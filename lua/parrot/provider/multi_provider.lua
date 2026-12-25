@@ -25,10 +25,15 @@ MultiProvider.__index = MultiProvider
 -- Default OpenAI-style implementation
 local defaults = {
   headers = function(self)
-    return {
+    local headers = {
       ["Content-Type"] = "application/json",
       ["Authorization"] = "Bearer " .. self.api_key,
     }
+    local host = type(self.endpoint) == "string" and self.endpoint:match("^https?://([^/:?#]+)")
+    if host and host:lower() == "api.perplexity.ai" then
+      headers["X-Pplx-Integration"] = "parrot.nvim"
+    end
+    return headers
   end,
 
   preprocess_payload = function(payload)
