@@ -1570,7 +1570,7 @@ function ChatHandler:prompt(params, target, model_obj, prompt, template, reset_h
       payload.acp_cwd_buf = src_buf -- the agent works in the edited file's repo (`buf` may be a popup now)
     end
     self:query(
-      nil,
+      src_buf,
       prov,
       payload,
       handler,

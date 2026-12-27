@@ -1,5 +1,4 @@
 local ui = require("parrot.ui")
-local utils = require("parrot.utils")
 
 local Preview = {}
 Preview.__index = Preview
@@ -8,6 +7,19 @@ Preview.__index = Preview
 local DIFF_ADD_HL = "DiffAdd"
 local DIFF_DELETE_HL = "DiffDelete"
 local DIFF_CHANGE_HL = "DiffChange"
+
+local uv = vim.uv or vim.loop
+
+local function stop_and_close_timer(timer)
+  if timer then
+    pcall(function()
+      if not timer:is_closing() then
+        timer:stop()
+        timer:close()
+      end
+    end)
+  end
+end
 
 --- Creates a new Preview instance
 ---@param options table Plugin options
@@ -22,68 +34,84 @@ function Preview:new(options)
   self.reject_fn = nil
   self.quit_fn = nil
   self.auto_apply_timer = nil
+  self.countdown_timer = nil
+  self.cleanup_augroup = nil
   return self
 end
 
---- Creates a unified diff between old and new content
+--- Creates a unified diff between old and new content using vim.diff
 ---@param old_lines table Original lines
 ---@param new_lines table Modified lines
 ---@return table Diff lines with metadata
 function Preview:create_diff(old_lines, new_lines)
   local diff_lines = {}
+
+  -- Treat single empty string on old side (append/prepend) as pure additions
+  if #old_lines == 1 and old_lines[1] == "" and (#new_lines > 1 or (new_lines[1] and new_lines[1] ~= "")) then
+    for i, line in ipairs(new_lines) do
+      table.insert(diff_lines, {
+        type = "add",
+        content = string.format("+%s", line),
+        old_num = nil,
+        new_num = i,
+      })
+    end
+    return diff_lines
+  end
+
+  local old_str = table.concat(old_lines, "\n") .. "\n"
+  local new_str = table.concat(new_lines, "\n") .. "\n"
+  local hunks = vim.diff(old_str, new_str, { result_type = "indices" })
+
   local old_idx = 1
   local new_idx = 1
 
-  -- Simple line-by-line diff implementation
-  while old_idx <= #old_lines or new_idx <= #new_lines do
-    local old_line = old_lines[old_idx]
-    local new_line = new_lines[new_idx]
-
-    if old_line == new_line then
-      -- Lines match - show context
+  for _, hunk in ipairs(hunks) do
+    local start_a, count_a, start_b, count_b = hunk[1], hunk[2], hunk[3], hunk[4]
+    local ctx_end_a = count_a > 0 and (start_a - 1) or start_a
+    while old_idx <= ctx_end_a and old_idx <= #old_lines and new_idx <= #new_lines do
       table.insert(diff_lines, {
         type = "context",
-        content = string.format(" %s", old_line or ""),
+        content = string.format(" %s", old_lines[old_idx] or ""),
         old_num = old_idx,
-        new_num = new_idx,
-      })
-      old_idx = old_idx + 1
-      new_idx = new_idx + 1
-    elseif old_idx > #old_lines then
-      -- Only new lines remaining - additions
-      table.insert(diff_lines, {
-        type = "add",
-        content = string.format("+%s", new_line or ""),
-        old_num = nil,
-        new_num = new_idx,
-      })
-      new_idx = new_idx + 1
-    elseif new_idx > #new_lines then
-      -- Only old lines remaining - deletions
-      table.insert(diff_lines, {
-        type = "delete",
-        content = string.format("-%s", old_line or ""),
-        old_num = old_idx,
-        new_num = nil,
-      })
-      old_idx = old_idx + 1
-    else
-      -- Lines differ - show as deletion + addition
-      table.insert(diff_lines, {
-        type = "delete",
-        content = string.format("-%s", old_line),
-        old_num = old_idx,
-        new_num = nil,
-      })
-      table.insert(diff_lines, {
-        type = "add",
-        content = string.format("+%s", new_line),
-        old_num = nil,
         new_num = new_idx,
       })
       old_idx = old_idx + 1
       new_idx = new_idx + 1
     end
+
+    for i = 0, count_a - 1 do
+      local idx = start_a + i
+      table.insert(diff_lines, {
+        type = "delete",
+        content = string.format("-%s", old_lines[idx] or ""),
+        old_num = idx,
+        new_num = nil,
+      })
+      old_idx = idx + 1
+    end
+
+    for i = 0, count_b - 1 do
+      local idx = start_b + i
+      table.insert(diff_lines, {
+        type = "add",
+        content = string.format("+%s", new_lines[idx] or ""),
+        old_num = nil,
+        new_num = idx,
+      })
+      new_idx = idx + 1
+    end
+  end
+
+  while old_idx <= #old_lines and new_idx <= #new_lines do
+    table.insert(diff_lines, {
+      type = "context",
+      content = string.format(" %s", old_lines[old_idx] or ""),
+      old_num = old_idx,
+      new_num = new_idx,
+    })
+    old_idx = old_idx + 1
+    new_idx = new_idx + 1
   end
 
   return diff_lines
@@ -215,12 +243,13 @@ function Preview:show_diff_preview(
   self.reject_fn = reject_callback
   self.quit_fn = quit_callback
 
-  -- Set up keymaps
+  -- Set up keymaps and window/buffer close cleanup
   self:setup_preview_keymaps()
+  self:setup_close_autocmds()
 
   -- Auto-apply timer if enabled
-  if self.options.preview_auto_apply and self.options.preview_timeout > 0 then
-    self.auto_apply_timer = vim.loop.new_timer()
+  if self.options.preview_auto_apply and (self.options.preview_timeout or 0) > 0 then
+    self.auto_apply_timer = uv.new_timer()
     self.auto_apply_timer:start(
       self.options.preview_timeout,
       0,
@@ -228,12 +257,26 @@ function Preview:show_diff_preview(
         self:apply_changes()
       end)
     )
-  end
-
-  -- Show countdown if auto-apply is enabled
-  if self.options.preview_auto_apply then
     self:show_countdown()
   end
+end
+
+--- Cancels timers and cleans up if the user closes the preview with :q or :bw.
+function Preview:setup_close_autocmds()
+  if not self.preview_buf or not vim.api.nvim_buf_is_valid(self.preview_buf) then
+    return
+  end
+  self.cleanup_augroup = vim.api.nvim_create_augroup("ParrotPreviewCleanup_" .. tostring(self.preview_buf), {
+    clear = true,
+  })
+  vim.api.nvim_create_autocmd({ "BufWipeout", "WinClosed" }, {
+    group = self.cleanup_augroup,
+    buffer = self.preview_buf,
+    once = true,
+    callback = function()
+      self:cleanup()
+    end,
+  })
 end
 
 --- Shows countdown for auto-apply
@@ -243,16 +286,16 @@ function Preview:show_countdown()
   end
 
   local remaining = self.options.preview_timeout
-  local countdown_timer = vim.loop.new_timer()
+  self.countdown_timer = uv.new_timer()
 
-  countdown_timer:start(
+  self.countdown_timer:start(
     0,
     1000,
     vim.schedule_wrap(function()
       remaining = remaining - 1000
-      if remaining <= 0 or not vim.api.nvim_buf_is_valid(self.preview_buf) then
-        countdown_timer:stop()
-        countdown_timer:close()
+      if remaining <= 0 or not self.preview_buf or not vim.api.nvim_buf_is_valid(self.preview_buf) then
+        stop_and_close_timer(self.countdown_timer)
+        self.countdown_timer = nil
         return
       end
 
@@ -300,51 +343,59 @@ end
 
 --- Applies the changes and closes the preview
 function Preview:apply_changes()
-  if self.apply_fn then
-    self.apply_fn()
-  end
+  local apply_fn = self.apply_fn
   self:cleanup()
+  if apply_fn then
+    apply_fn()
+  end
 end
 
 --- Rejects the changes and closes the preview
 function Preview:reject_changes()
-  if self.reject_fn then
-    self.reject_fn()
-  end
+  local reject_fn = self.reject_fn
   self:cleanup()
+  if reject_fn then
+    reject_fn()
+  end
 end
 
 --- Closes the preview without applying changes
 function Preview:close_preview()
-  if self.quit_fn then
-    self.quit_fn()
-  else
-    self:reject_changes()
-  end
+  local quit_fn = self.quit_fn
+  local reject_fn = self.reject_fn
   self:cleanup()
+  if quit_fn then
+    quit_fn()
+  elseif reject_fn then
+    reject_fn()
+  end
 end
 
 --- Cleans up timers and closes preview window
 function Preview:cleanup()
-  -- Stop auto-apply timer
-  if self.auto_apply_timer then
-    self.auto_apply_timer:stop()
-    self.auto_apply_timer:close()
-    self.auto_apply_timer = nil
+  stop_and_close_timer(self.auto_apply_timer)
+  self.auto_apply_timer = nil
+
+  stop_and_close_timer(self.countdown_timer)
+  self.countdown_timer = nil
+
+  if self.cleanup_augroup then
+    pcall(vim.api.nvim_del_augroup_by_id, self.cleanup_augroup)
+    self.cleanup_augroup = nil
   end
 
-  -- Close preview window
-  if self.close_fn then
-    self.close_fn()
-  end
-
-  -- Reset state
+  local close_fn = self.close_fn
+  -- Reset state before closing window so re-entrant close events are no-ops
   self.preview_buf = nil
   self.preview_win = nil
   self.close_fn = nil
   self.apply_fn = nil
   self.reject_fn = nil
   self.quit_fn = nil
+
+  if close_fn then
+    pcall(close_fn)
+  end
 end
 
 return Preview
