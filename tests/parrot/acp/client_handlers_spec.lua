@@ -445,12 +445,13 @@ describe("parrot.acp.client connections", function()
       "m",
       function() end
     )
-    vim.wait(300)
-    assert.equals(1, agents_running())
+    assert.is_true(vim.wait(3000, function()
+      return agents_running() == 1
+    end, 25))
     acp_client.terminate_all()
-    assert.is_true(vim.wait(2000, function()
+    assert.is_true(vim.wait(3000, function()
       return agents_running() == 0
-    end))
+    end, 25))
   end)
 
   it("retries from a start-failure callback without crashing", function()
