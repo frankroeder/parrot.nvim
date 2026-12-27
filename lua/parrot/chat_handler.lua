@@ -377,9 +377,13 @@ function ChatHandler:Cmd(params)
       end,
       vim.schedule_wrap(function(qid)
         local qt = self.queries:get(qid)
+        local error_occurred = (not qt) or qt.error_occurred or false
         if self.options.enable_spinner and spinner then
-          local error_occurred = qt and qt.error_occurred or false
           spinner:stop(error_occurred)
+        end
+        if error_occurred then
+          vim.cmd("doautocmd User PrtDone")
+          return
         end
         -- Clean the full response at the end
         local clean_response = full_response
@@ -915,7 +919,7 @@ function ChatHandler:_chat_respond(params)
     vim.schedule_wrap(function(qid)
       local qt = self.queries:get(qid)
       if self.options.enable_spinner and spinner then
-        local error_occurred = qt and qt.error_occurred or false
+        local error_occurred = (not qt) or qt.error_occurred or false
         spinner:stop(error_occurred)
       end
       -- the chat may have been deleted while the response was finishing
@@ -942,8 +946,8 @@ function ChatHandler:_chat_respond(params)
       utils.undojoin(buf)
       vim.api.nvim_buf_set_lines(buf, -1, -1, false, { "" })
 
-      -- if topic is "?" and provider has a topic config, then generate it
-      if headers.topic == "?" then
+      -- if topic is "?" and provider has a topic config, then generate it (skip on error)
+      if headers.topic == "?" and not qt.error_occurred then
         local topic_prov = model_obj.provider
         local cfg = self.providers[topic_prov.name] or {}
         if cfg.topic and cfg.topic.model then
@@ -1572,7 +1576,7 @@ function ChatHandler:prompt(params, target, model_obj, prompt, template, reset_h
       vim.schedule_wrap(function(qid)
         local qt = self.queries:get(qid)
         if self.options.enable_spinner and spinner then
-          local error_occurred = qt and qt.error_occurred or false
+          local error_occurred = (not qt) or qt.error_occurred or false
           spinner:stop(error_occurred)
         end
         -- Call the custom on_exit handler if it exists
@@ -1791,6 +1795,9 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
       type = type(handler),
       handler = handler,
     })
+    if on_exit then
+      on_exit(nil)
+    end
     return
   end
 
@@ -1801,8 +1808,11 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
   if not provider:verify() then
     logger.error("Provider verification failed", {
       method = "ChatHandler:query",
-      provider = provider,
+      provider = provider.name,
     })
+    if on_exit then
+      on_exit(nil)
+    end
     return
   end
 
@@ -1828,6 +1838,7 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
   local args = {
     "--no-buffer",
     "--silent",
+    "--fail-with-body",
     "-d",
     "@-",
   }
@@ -1892,6 +1903,9 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
       response = result,
     })
     if res.code ~= 0 then
+      pcall(function()
+        provider:process_onexit(result)
+      end)
       logger.error("ChatHandler:query curl failed", {
         exit_code = res.code,
         response = result,
