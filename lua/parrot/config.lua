@@ -161,18 +161,7 @@ local defaults = {
   hooks = {
     Info = function(plugin, params)
       local bufnr = vim.api.nvim_create_buf(false, true)
-      local copy = vim.deepcopy(plugin)
-      for provider, _ in pairs(copy.providers) do
-        local s = copy.providers[provider].api_key
-        if s and type(s) == "string" then
-          -- keys of 6 characters or fewer used to leak (`string.rep` of a negative count is "")
-          if #s <= 6 then
-            copy.providers[provider].api_key = "******"
-          else
-            copy.providers[provider].api_key = s:sub(1, 3) .. string.rep("*", #s - 6) .. s:sub(-3)
-          end
-        end
-      end
+      local copy = utils.redact_sensitive(plugin)
       local plugin_info = string.format("Plugin structure:\n%s", vim.inspect(copy))
       local params_info = string.format("Command params:\n%s", vim.inspect(params))
       local lines = vim.split(plugin_info .. "\n" .. params_info, "\n")

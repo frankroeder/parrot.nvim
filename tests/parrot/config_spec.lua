@@ -82,4 +82,24 @@ describe("PrtInfo masking", function()
     assert.truthy(text:find("printf", 1, true))
     vim.api.nvim_win_set_buf(0, original)
   end)
+
+  it("masks api_key inside nested current_provider.chat and current_provider.command", function()
+    local original = vim.api.nvim_get_current_buf()
+    config.hooks.Info({
+      providers = {
+        openai = { api_key = "sk-topsecretkey12345" },
+      },
+      chat_handler = {
+        current_provider = {
+          chat = { name = "openai", api_key = "sk-chatsecretkey9876" },
+          command = { name = "openai", api_key = "sk-cmdsecretkey54321" },
+        },
+      },
+    }, {})
+    local text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+    assert.is_nil(text:find("sk-topsecretkey12345", 1, true))
+    assert.is_nil(text:find("sk-chatsecretkey9876", 1, true))
+    assert.is_nil(text:find("sk-cmdsecretkey54321", 1, true))
+    vim.api.nvim_win_set_buf(0, original)
+  end)
 end)

@@ -1853,8 +1853,9 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
   -- vim.system delivers raw chunks, so collect the full output and split it into lines ourselves
   local stdout_chunks = {}
   local pending = ""
+  local safe_curl_params, cleanup_curl_cfg = utils.prepare_curl_args(curl_params)
   local job
-  job = vim.system({ "curl", unpack(curl_params) }, {
+  job = vim.system({ "curl", unpack(safe_curl_params) }, {
     stdin = json_payload,
     stdout = function(_, data)
       logger.debug("ChatHandler:query on_stdout", {
@@ -1888,6 +1889,7 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
       end
     end,
   }, function(res)
+    cleanup_curl_cfg()
     -- the process is gone; drop it before any early return below
     self.pool:remove(job.pid)
     local result = table.concat(stdout_chunks)

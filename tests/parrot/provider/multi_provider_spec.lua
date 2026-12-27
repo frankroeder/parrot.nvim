@@ -776,12 +776,22 @@ describe("MultiProvider", function()
     end)
 
     describe("default fetch via curl", function()
-      local original_system, calls
+      local original_system, calls, cfg_contents
       before_each(function()
         original_system = vim.system
         calls = {}
+        cfg_contents = {}
         vim.system = function(cmd, opts)
           table.insert(calls, cmd)
+          for i, arg in ipairs(cmd) do
+            if arg == "-K" and cmd[i + 1] then
+              local f = io.open(cmd[i + 1], "r")
+              if f then
+                table.insert(cfg_contents, f:read("*a"))
+                f:close()
+              end
+            end
+          end
           return {
             wait = function()
               return { code = 0, stdout = '{"data":[{"id":"m1"},{"id":"m2"}]}' }
@@ -804,14 +814,16 @@ describe("MultiProvider", function()
         })
       end
 
-      it("passes provider curl_params and headers to curl", function()
+      it("passes provider curl_params and headers to curl via -K config without leaking key in argv", function()
         local models = new_provider("https://api.test.com/v1/models"):get_available_models()
         assert.are.same({ "m1", "m2" }, models)
         local cmd = calls[1]
         assert.equals("curl", cmd[1])
         assert.equals("https://api.test.com/v1/models", cmd[2])
         assert.are.same({ "-k", "--noproxy", "*" }, { cmd[3], cmd[4], cmd[5] })
-        assert.is_true(vim.tbl_contains(cmd, "Authorization: Bearer secret"))
+        assert.is_false(vim.tbl_contains(cmd, "Authorization: Bearer secret"))
+        assert.is_true(vim.tbl_contains(cmd, "-K"))
+        assert.truthy(cfg_contents[1] and cfg_contents[1]:find("Authorization: Bearer secret", 1, true))
       end)
 
       it("does not grow a model_endpoint table across fetches", function()
@@ -822,7 +834,11 @@ describe("MultiProvider", function()
         p:get_available_models()
         p:get_available_models()
         assert.are.same({ "https://api.test.com/v1/models" }, endpoint_args)
-        assert.are.same(calls[1], calls[2])
+        assert.equals(#calls[1], #calls[2])
+        assert.are.same(
+          { calls[1][1], calls[1][2], calls[1][3], calls[1][4], calls[1][5] },
+          { calls[2][1], calls[2][2], calls[2][3], calls[2][4], calls[2][5] }
+        )
       end)
     end)
   end)
@@ -1315,5 +1331,57 @@ describe("MultiProvider", function()
       -- Note: We don't test infinite recursion as it would cause real stack overflow
       -- In practice, Lua would throw a stack overflow error for truly infinite recursion
     end)
+  end)
+end)
+
+
+describe("MultiProvider dynamic api_key and redaction", function()
+  it("re-resolves dynamic function api_key on every request instead of caching forever", function()
+    local counter = 0
+    local provider = MultiProvider:new({
+      name = "dyn",
+      endpoint = "https://api.example.com/v1/chat/completions",
+      api_key = function()
+        counter = counter + 1
+        return "tok-" .. tostring(counter)
+      end,
+      models = { "m1" },
+    })
+
+    assert.is_true(provider:verify())
+    assert.are.equal("tok-1", provider.api_key)
+    local p1 = provider:curl_params()
+    assert.are.equal("tok-2", provider.api_key)
+    assert.is_true(vim.tbl_contains(p1, "Authorization: Bearer tok-2"))
+
+    local p2 = provider:curl_params()
+    assert.are.equal("tok-3", provider.api_key)
+    assert.is_true(vim.tbl_contains(p2, "Authorization: Bearer tok-3"))
+  end)
+
+  it("moves -H auth headers out of curl argv into a 0600 temp config file", function()
+    local utils = require("parrot.utils")
+    local safe, cleanup = utils.prepare_curl_args({
+      "https://api.example.com/v1/chat/completions",
+      "-H",
+      "Authorization: Bearer super-secret-token",
+      "--silent",
+    })
+    for _, arg in ipairs(safe) do
+      assert.is_nil(tostring(arg):find("super-secret-token", 1, true))
+    end
+    local k_idx
+    for idx, arg in ipairs(safe) do
+      if arg == "-K" then
+        k_idx = idx
+      end
+    end
+    assert.is_not_nil(k_idx)
+    local cfg_path = safe[k_idx + 1]
+    local stat = (vim.uv or vim.loop).fs_stat(cfg_path)
+    assert.is_not_nil(stat)
+    assert.are.equal(tonumber("600", 8), bit.band(stat.mode, tonumber("777", 8)))
+    cleanup()
+    assert.is_nil((vim.uv or vim.loop).fs_stat(cfg_path))
   end)
 end)

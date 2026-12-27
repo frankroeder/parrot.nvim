@@ -608,4 +608,100 @@ function M.generate_endpoint_hash(provider)
   return string.format("%08x", hash)
 end
 
+
+--- Masks an API key string for safe display/logging.
+---@param s any
+---@return any
+M.mask_api_key = function(s)
+  if type(s) ~= "string" then
+    return s
+  end
+  -- keys of 6 characters or fewer used to leak (`string.rep` of a negative count is "")
+  if #s <= 6 then
+    return "******"
+  end
+  return s:sub(1, 3) .. string.rep("*", #s - 6) .. s:sub(-3)
+end
+
+--- Deep-copies a table while redacting any nested api_key / _api_key_source string fields.
+---@param value any
+---@param seen? table
+---@return any
+M.redact_sensitive = function(value, seen)
+  if type(value) ~= "table" then
+    return value
+  end
+  seen = seen or {}
+  if seen[value] then
+    return seen[value]
+  end
+  local copy = {}
+  seen[value] = copy
+  for k, v in pairs(value) do
+    if (k == "api_key" or k == "_api_key_source") and type(v) == "string" then
+      copy[k] = M.mask_api_key(v)
+    elseif type(v) == "table" then
+      copy[k] = M.redact_sensitive(v, seen)
+    else
+      copy[k] = v
+    end
+  end
+  return copy
+end
+
+--- Moves -H / --header arguments out of curl argv into a 0600 temporary config file (-K)
+--- so API keys and auth headers are not exposed in process listings (ps).
+---@param args table
+---@return table safe_args, fun() cleanup
+M.prepare_curl_args = function(args)
+  local safe_args = {}
+  local headers = {}
+  local i = 1
+  while i <= #args do
+    local arg = args[i]
+    if (arg == "-H" or arg == "--header") and args[i + 1] ~= nil then
+      table.insert(headers, tostring(args[i + 1]))
+      i = i + 2
+    else
+      table.insert(safe_args, arg)
+      i = i + 1
+    end
+  end
+
+  if #headers == 0 then
+    return safe_args, function() end
+  end
+
+  local uv = vim.uv or vim.loop
+  local cfg_path = vim.fn.tempname() .. ".curlcfg"
+  local lines = {}
+  for _, h in ipairs(headers) do
+    local clean = h:gsub("[\r\n]", " "):gsub("\\", "\\\\"):gsub('"', '\\"')
+    table.insert(lines, string.format('header = "%s"', clean))
+  end
+  local payload = table.concat(lines, "\n") .. "\n"
+
+  local fd, open_err = uv.fs_open(cfg_path, "w", tonumber("600", 8))
+  if not fd then
+    logger.warning("Failed to create curl header config file, falling back to argv", { error = open_err })
+    return args, function() end
+  end
+  uv.fs_write(fd, payload, 0)
+  uv.fs_close(fd)
+
+  table.insert(safe_args, "-K")
+  table.insert(safe_args, cfg_path)
+
+  local cleaned = false
+  local function cleanup()
+    if cleaned then
+      return
+    end
+    cleaned = true
+    pcall(uv.fs_unlink, cfg_path)
+  end
+
+  return safe_args, cleanup
+end
+
 return M

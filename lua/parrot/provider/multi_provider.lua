@@ -266,16 +266,28 @@ local defaults = {
       return ids
     end
 
-    local cmd = { "curl", unpack(args) }
+    local safe_args, cleanup = utils.prepare_curl_args(args)
+    local cmd = { "curl", unpack(safe_args) }
     if not callback then
-      return parse(vim.system(cmd, { text = true }):wait(5000).stdout)
+      local ok, res = pcall(function()
+        return vim.system(cmd, { text = true }):wait(5000)
+      end)
+      cleanup()
+      return parse(ok and res and res.stdout or "")
     end
-    vim.system(cmd, { text = true, timeout = 5000 }, function(res)
+    local ok = pcall(vim.system, cmd, { text = true, timeout = 5000 }, function(res)
+      cleanup()
       -- on_exit runs in a fast event; parse (user process_onexit) and callback on the main loop
       vim.schedule(function()
         callback(parse(res.stdout))
       end)
     end)
+    if not ok then
+      cleanup()
+      vim.schedule(function()
+        callback(self.models)
+      end)
+    end
     return {}
   end,
 }
@@ -296,6 +308,7 @@ function MultiProvider:new(config)
   self.name = config.name
   self.endpoint = config.endpoint
   self.model_endpoint = config.model_endpoint or ""
+  self._api_key_source = config.api_key
   self.api_key = config.api_key
   if config.model then
     self.models = type(config.model) == "string" and { config.model } or config.model
@@ -478,7 +491,10 @@ end
 -- Returns the curl parameters for the API request
 ---@return table
 function MultiProvider:curl_params()
-  local api_key = self:resolve_api_key(self.api_key)
+  local key_source = (type(self._api_key_source) == "table" or type(self._api_key_source) == "function")
+      and self._api_key_source
+    or self.api_key
+  local api_key = self:resolve_api_key(key_source)
   if not api_key then
     return {}
   end
@@ -516,7 +532,10 @@ end
 -- Verifies the API key or executes a routine to retrieve it
 ---@return boolean
 function MultiProvider:verify()
-  local resolved_key = self:resolve_api_key(self.api_key)
+  local key_source = (type(self._api_key_source) == "table" or type(self._api_key_source) == "function")
+      and self._api_key_source
+    or self.api_key
+  local resolved_key = self:resolve_api_key(key_source)
   if resolved_key then
     self.api_key = resolved_key
     return true
