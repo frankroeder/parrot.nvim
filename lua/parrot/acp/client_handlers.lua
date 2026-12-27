@@ -142,7 +142,8 @@ function M.create(opts)
   local pending_permissions = {} -- sessionId -> { [key] = fun() answering an open prompt with `cancelled` }
   local roots = {} -- real paths the agent may read, write, and use as a terminal cwd
   local session_root = {} -- sessionId -> one of `roots`
-  local grants = {} -- sessionId -> true after the user picks an allow_* permission option
+  local session_grants = {} -- sessionId -> true after the user picks allow_always
+  local once_grants = {} -- sessionId -> remaining single-operation grants from allow_once
 
   local function add_root(path)
     if type(path) ~= "string" or path == "" or path:find("\0", 1, true) then
@@ -179,15 +180,34 @@ function M.create(opts)
     end
   end
 
-  local function approved(session_id)
+  local function is_always_approved()
     local approve = M.always_approve[opts.name]
     if approve == nil then
       approve = opts.always_approve
     end
-    if approve then
+    return approve == true
+  end
+
+  local function approved(session_id)
+    if is_always_approved() then
       return true
     end
-    return type(session_id) == "string" and grants[session_id] == true
+    if type(session_id) ~= "string" or session_id == "" then
+      return false
+    end
+    return session_grants[session_id] == true or (once_grants[session_id] or 0) > 0
+  end
+
+  local function consume_grant(session_id)
+    if is_always_approved() then
+      return
+    end
+    if type(session_id) == "string" and not session_grants[session_id] then
+      local remaining = once_grants[session_id] or 0
+      if remaining > 0 then
+        once_grants[session_id] = remaining - 1
+      end
+    end
   end
 
   ---@param session_id string|nil
@@ -206,6 +226,7 @@ function M.create(opts)
       or roots
     for _, root in ipairs(candidates) do
       if inside_root(resolved, root) then
+        consume_grant(session_id)
         return resolved
       end
     end
@@ -354,9 +375,11 @@ function M.create(opts)
         if idx then
           local option = params.options[idx]
           -- only an explicit allow survives with always_approve off; auto-approve does not grant this
-          if option and type(option.kind) == "string" and vim.startswith(option.kind, "allow") then
-            if type(params.sessionId) == "string" and params.sessionId ~= "" then
-              grants[params.sessionId] = true
+          if option and type(option.kind) == "string" and type(params.sessionId) == "string" and params.sessionId ~= "" then
+            if option.kind == "allow_always" then
+              session_grants[params.sessionId] = true
+            elseif option.kind == "allow_once" or vim.startswith(option.kind, "allow") then
+              once_grants[params.sessionId] = (once_grants[params.sessionId] or 0) + 1
             end
           end
           answer({ outcome = "selected", optionId = option.optionId })
@@ -368,18 +391,18 @@ function M.create(opts)
     end
 
     if method == "terminal/create" then
-      if not approved(params.sessionId) then
-        deny(respond, "Permission denied")
-        return
-      end
-
       local cwd = params.cwd
       if type(cwd) ~= "string" or cwd == "" then
+        if not approved(params.sessionId) then
+          deny(respond, "Permission denied")
+          return
+        end
         cwd = (type(params.sessionId) == "string" and session_root[params.sessionId]) or roots[1]
         if not cwd then
           deny(respond, "Path is outside the allowed project root")
           return
         end
+        consume_grant(params.sessionId)
       else
         local resolved_cwd, cwd_err = authorize(params.sessionId, cwd)
         if not resolved_cwd then
