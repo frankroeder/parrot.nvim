@@ -305,13 +305,8 @@ function ChatHandler:prepare_commands()
     -- uppercase first letter
     local command = name:gsub("^%l", string.upper)
 
-    local model_obj = self:get_model("command")
-    -- popup is like ephemeral one off chat
-    if target == ui.Target.popup then
-      model_obj = self:get_model("chat")
-    end
-
     local cmd = function(params)
+      local model_obj = self:get_model(target == ui.Target.popup and "chat" or "command")
       local template = self.options.template_command
       if params.range == 2 then
         local key = ui.template_key_for_target(target)
@@ -319,7 +314,7 @@ function ChatHandler:prepare_commands()
       end
       local cmd_prefix = Placeholders:render_from_list(
         self.options.command_prompt_prefix_template,
-        { ["{{llm}}"] = self:get_model("command").name }
+        { ["{{llm}}"] = (self:get_model("command").name or "") }
       )
       self:prompt(params, target, model_obj, cmd_prefix, utils.trim(template), true)
     end

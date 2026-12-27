@@ -103,3 +103,46 @@ describe("PrtInfo masking", function()
     vim.api.nvim_win_set_buf(0, original)
   end)
 end)
+
+
+describe("config.setup resilience", function()
+  it("works when called with no arguments or an empty table", function()
+    assert.has_no.errors(function()
+      config.setup()
+    end)
+    assert.is_true(config.loaded)
+    assert.equal(2, vim.fn.exists(":PrtChatNew"))
+
+    assert.has_no.errors(function()
+      config.setup({})
+    end)
+    assert.is_true(config.loaded)
+    assert.are.same({}, config.available_providers)
+  end)
+
+  it("skips a misconfigured provider without aborting setup or dropping valid providers", function()
+    assert.has_no.errors(function()
+      config.setup({
+        state_dir = vim.fn.tempname(),
+        chat_dir = vim.fn.tempname(),
+        providers = {
+          broken = {
+            name = "broken",
+            endpoint = "https://api.example.com/v1/chat/completions",
+            -- missing api_key
+            models = { "bad-model" },
+          },
+          good = {
+            name = "good",
+            endpoint = "https://api.example.com/v1/chat/completions",
+            api_key = "valid-key",
+            models = { "good-model" },
+          },
+        },
+      })
+    end)
+    assert.are.same({ "good" }, config.available_providers)
+    assert.are.same({ "good-model" }, config.available_models.good)
+    assert.equal(2, vim.fn.exists(":PrtChatNew"))
+  end)
+end)
