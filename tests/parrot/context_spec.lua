@@ -47,7 +47,8 @@ describe("context", function()
     end)
 
     it("should handle invalid input gracefully", function()
-      local invalid_inputs = { nil, 123, {}, function() end }
+      assert.are.equal("", context.insert_contexts(nil))
+      local invalid_inputs = { 123, {}, function() end }
       for _, input in ipairs(invalid_inputs) do
         error_messages = {}
         local result = context.insert_contexts(input)
@@ -261,6 +262,34 @@ describe("context", function()
       local msg = "@file:test/*.txt"
       local result = context.insert_contexts(msg)
       local expected = "\n\n" .. full_path .. "\n```\n" .. content .. "\n```"
+      assert.are.equal(expected, result)
+    end)
+
+    it("should preserve Kotlin @file annotations instead of dropping them", function()
+      local msg = '@file:JvmName("MyClass")\npackage com.example'
+      local result = context.insert_contexts(msg)
+      assert.are.equal(msg, result)
+    end)
+
+    it("should not expand directives inside fenced code blocks", function()
+      vim.fn.writefile({ "secret" }, "test/secret.txt")
+      local msg = "```kotlin\n@file:test/secret.txt\n```"
+      local result = context.insert_contexts(msg)
+      assert.are.equal(msg, result)
+    end)
+
+    it("should not execute shell backticks in @file or @directory", function()
+      local marker = "test/pwned_marker.txt"
+      context.insert_contexts("@file:`touch " .. marker .. "`")
+      context.insert_contexts("@directory:`touch " .. marker .. "`")
+      assert.are.equal(0, vim.fn.filereadable(marker))
+    end)
+
+    it("should attach files from @directory without shell expansion", function()
+      vim.fn.writefile({ "dir file content" }, "test/a.txt")
+      local full_path = vim.fn.fnamemodify("test/a.txt", ":p")
+      local result = context.insert_contexts("Check dir:\n@directory:test")
+      local expected = "Check dir:\n\n" .. full_path .. "\n```\ndir file content\n```"
       assert.are.equal(expected, result)
     end)
   end)

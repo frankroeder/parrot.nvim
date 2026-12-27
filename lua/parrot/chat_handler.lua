@@ -896,7 +896,7 @@ function ChatHandler:_chat_respond(params)
 
   -- add completion context
   if self.has_completion then
-    conversation:map_content(insert_contexts)
+    conversation:map_content(insert_contexts, "user")
   end
 
   -- determine chat params or fallback to {}
@@ -1559,7 +1559,7 @@ function ChatHandler:prompt(params, target, model_obj, prompt, template, reset_h
 
     -- add completion context
     if self.has_completion then
-      conversation:map_content(insert_contexts)
+      conversation:map_content(insert_contexts, "user")
     end
 
     -- determine command params or fallback to {}
