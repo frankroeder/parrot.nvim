@@ -1,8 +1,47 @@
 local futils = require("parrot.file_utils")
 local utils = require("parrot.utils")
+local logger = require("parrot.logger")
 
 local State = {}
 State.__index = State
+
+local NON_CHAT_MODEL_PATTERNS = {
+  "embed",
+  "whisper",
+  "tts",
+  "dall%-e",
+  "moderation",
+  "transcribe",
+  "realtime",
+  "audio",
+  "sora",
+  "rerank",
+  "babbage",
+  "davinci",
+  "image",
+}
+
+local function is_non_chat_model(model_name)
+  if type(model_name) ~= "string" then
+    return false
+  end
+  local lower = model_name:lower()
+  for _, pat in ipairs(NON_CHAT_MODEL_PATTERNS) do
+    if lower:find(pat) then
+      return true
+    end
+  end
+  return false
+end
+
+local function select_fallback_model(models)
+  for _, model in ipairs(models) do
+    if not is_non_chat_model(model) then
+      return model
+    end
+  end
+  return models[1]
+end
 
 --- Creates a new State instance.
 --- @param state_dir string # Directory where the state file is located.
@@ -86,7 +125,19 @@ function State:load_models(provider, model_type, available_models)
     if state_model and is_valid_model then
       self._state[provider][model_type] = state_model
     else
-      self._state[provider][model_type] = available_models[provider][1]
+      local fallback = select_fallback_model(available_models[provider])
+      if state_model and not is_valid_model then
+        logger.warning(
+          string.format(
+            "Saved %s '%s' for provider '%s' is no longer available; falling back to '%s'",
+            model_type,
+            tostring(state_model),
+            provider,
+            tostring(fallback)
+          )
+        )
+      end
+      self._state[provider][model_type] = fallback
     end
   end
 end
@@ -116,7 +167,7 @@ function State:refresh(available_providers, available_models)
   self:save()
 end
 
---- Saves the current state to the state file.
+--- Saves the current state to the state file when it has changed.
 function State:save()
   -- Merge cached_models from file_state into _state before saving
   for provider, data in pairs(self.file_state) do
@@ -125,7 +176,16 @@ function State:save()
     end
   end
 
+  if
+    self._last_saved_state
+    and vim.fn.filereadable(self.state_file) == 1
+    and vim.deep_equal(self._state, self._last_saved_state)
+  then
+    return
+  end
+
   futils.table_to_file(self._state, self.state_file)
+  self._last_saved_state = vim.deepcopy(self._state)
 end
 
 --- Sets the current provider.
@@ -141,11 +201,9 @@ end
 --- Gets the current provider.
 --- @return string|nil
 function State:get_provider(is_chat)
-  if is_chat then
-    return self.file_state.current_provider.chat or self._state.current_provider.chat
-  else
-    return self.file_state.current_provider.command or self._state.current_provider.command
-  end
+  local key = is_chat and "chat" or "command"
+  return (self._state.current_provider and self._state.current_provider[key])
+    or (self.file_state.current_provider and self.file_state.current_provider[key])
 end
 
 --- Sets the model for a specific provider and interaction type.

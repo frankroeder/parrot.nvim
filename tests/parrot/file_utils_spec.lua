@@ -317,4 +317,15 @@ describe("file_utils", function()
       vim.cmd("cd " .. original_cwd)
     end)
   end)
+
+  it("table_to_file preserves existing file if JSON encoding fails", function()
+    local futils = require("parrot.file_utils")
+    local path = vim.fn.tempname() .. ".json"
+    futils.table_to_file({ ok = true }, path)
+    -- Functions cannot be JSON-encoded; existing file must stay intact
+    futils.table_to_file({ bad = function() end }, path)
+    local loaded = futils.file_to_table(path)
+    assert.are.same({ ok = true }, loaded)
+    vim.fn.delete(path)
+  end)
 end)
