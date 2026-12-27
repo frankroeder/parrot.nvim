@@ -39,19 +39,21 @@ local defaults = {
       message.content = message.content:gsub("^%s*(.-)%s*$", "%1")
     end
 
-    -- OpenAI reasoning models (o1, o3, o4) have specific parameter requirements
-    -- These models don't support system prompts or certain sampling parameters
+    -- OpenAI reasoning and GPT-5 models expect the "developer" role instead of "system"
+    -- and reject unsupported sampling parameters when reasoning is active.
     -- See: https://platform.openai.com/docs/guides/reasoning
-    if payload.model and string.match(payload.model, "^o[134]") then
-      -- Remove system prompt as it's not supported by reasoning models
-      if payload.messages[1] and payload.messages[1].role == "system" then
-        table.remove(payload.messages, 1)
+    if payload.model and (string.match(payload.model, "^o%d") or string.match(payload.model, "^gpt%-5")) then
+      for _, message in ipairs(payload.messages) do
+        if message.role == "system" then
+          message.role = "developer"
+        end
       end
-      -- Set fixed values for parameters that reasoning models don't support
-      payload.temperature = 1
-      payload.top_p = 1
-      payload.presence_penalty = 0
-      payload.frequency_penalty = 0
+      if payload.reasoning_effort ~= "none" then
+        payload.temperature = nil
+        payload.top_p = nil
+        payload.presence_penalty = nil
+        payload.frequency_penalty = nil
+      end
       payload.logprobs = nil
       payload.logit_bias = nil
       payload.top_logprobs = nil

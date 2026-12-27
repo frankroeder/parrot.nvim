@@ -181,8 +181,8 @@ The minimal requirement is to at least set up one provider, such as the one prov
             model = "gpt-5.6-luna",
             params = { max_completion_tokens = 64, reasoning_effort = "none" },
           },
-          models ={
-            "gpt-4o",
+          models = {
+            "gpt-5.6-luna",
           }
         },
       },
@@ -311,8 +311,8 @@ to consider a visual selection within an API request.
         --  a selection of models that parrot can remember across sessions
         --  NOTE: This will be handled more intelligently in a future version
         models = {
-          "gpt-4.1",
-          "gpt-4.1-mini",
+          "gpt-5.6-luna",
+          "gpt-5-mini",
         },
       },
       ...
@@ -384,7 +384,7 @@ to consider a visual selection within an API request.
     command_auto_select_response = true,
 
     -- Time in hours until the model cache is refreshed
-    -- Set to 0 to deactive model caching
+    -- Set to 0 to keep cached models indefinitely; set to a negative number (e.g. -1) to disable caching
     model_cache_expiry_hours = 48,
 
     -- Notify about the token usage of each request, when the provider reports it.
@@ -481,7 +481,7 @@ providers = {
     name = "anthropic",
     endpoint = "https://api.anthropic.com/v1/messages",
     model_endpoint = "https://api.anthropic.com/v1/models",
-    api_key = utils.get_api_key("anthropic-api-key", "ANTHROPIC_API_KEY"),
+    api_key = os.getenv "ANTHROPIC_API_KEY",
     params = {
       chat = { max_tokens = 4096 },
       command = { max_tokens = 4096 },
@@ -707,6 +707,7 @@ providers = {
   ollama = {
     name = "ollama",
     endpoint = "http://localhost:11434/api/chat",
+    model_endpoint = "http://localhost:11434/api/tags",
     api_key = "", -- not required for local Ollama
     params = {
       chat = { temperature = 1.5, top_p = 1, num_ctx = 8192, min_p = 0.05 },
@@ -877,7 +878,7 @@ providers = {
     -- fallback when the model list cannot be fetched
     models = {
       "claude-3-5-sonnet",
-      "gpt-4o",
+      "gpt-5.6-luna",
       "gemini-2.5-pro",
       "deepseek-chat",
       "deepseek-reasoner",
@@ -1214,7 +1215,7 @@ For buffer-specific cancellation in custom code:
 
 ```lua
 -- Stop only jobs for current buffer
-local chat_handler = require("parrot").chat_handler
+local chat_handler = require("parrot.config").chat_handler
 chat_handler:stop({ buffer = vim.api.nvim_get_current_buf() })
 
 -- Stop without notification

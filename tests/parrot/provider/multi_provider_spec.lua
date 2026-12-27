@@ -1385,3 +1385,51 @@ describe("MultiProvider dynamic api_key and redaction", function()
     assert.is_nil((vim.uv or vim.loop).fs_stat(cfg_path))
   end)
 end)
+
+
+describe("MultiProvider OpenAI reasoning and GPT-5 preprocessing", function()
+  local provider
+  before_each(function()
+    provider = MultiProvider:new({
+      name = "openai",
+      endpoint = "https://api.openai.com/v1/chat/completions",
+      api_key = "test-key",
+      models = { "o3", "gpt-5.6-luna" },
+    })
+  end)
+
+  it("maps system messages to developer instead of dropping them on o3 and gpt-5 models", function()
+    for _, model in ipairs({ "o3", "o4-mini", "gpt-5", "gpt-5.6-luna" }) do
+      local res = provider:preprocess_payload({
+        model = model,
+        messages = {
+          { role = "system", content = "Follow repo rules." },
+          { role = "user", content = "Hello" },
+        },
+        temperature = 1.1,
+        top_p = 1,
+        logprobs = true,
+      })
+      assert.equals(2, #res.messages)
+      assert.equals("developer", res.messages[1].role)
+      assert.equals("Follow repo rules.", res.messages[1].content)
+      assert.is_nil(res.temperature)
+      assert.is_nil(res.top_p)
+      assert.is_nil(res.logprobs)
+    end
+  end)
+
+  it("preserves sampling params when reasoning_effort is none", function()
+    local res = provider:preprocess_payload({
+      model = "gpt-5.6-luna",
+      reasoning_effort = "none",
+      temperature = 0.7,
+      messages = {
+        { role = "system", content = "Concise." },
+        { role = "user", content = "Hi" },
+      },
+    })
+    assert.equals("developer", res.messages[1].role)
+    assert.equals(0.7, res.temperature)
+  end)
+end)
