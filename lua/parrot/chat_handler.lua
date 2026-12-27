@@ -512,18 +512,13 @@ function ChatHandler:context(params)
 
   local cbuf = vim.api.nvim_get_current_buf()
 
-  local file_name = ""
-  local buf = utils.get_buffer(".parrot.md")
-  if buf then
-    file_name = vim.api.nvim_buf_get_name(buf)
-  else
-    local git_root = futils.find_git_root()
-    if git_root == "" then
-      logger.warning("Not in a git repository")
-      return
-    end
-    file_name = git_root .. "/.parrot.md"
+  local git_root = futils.find_git_root()
+  if git_root == "" then
+    logger.warning("Not in a git repository")
+    return
   end
+  local file_name = utils.path_join(git_root, ".parrot.md")
+  local buf
 
   if vim.fn.filereadable(file_name) ~= 1 then
     vim.fn.writefile({ "Additional context is provided below.", "" }, file_name)
@@ -766,8 +761,8 @@ function ChatHandler:chat_paste(params)
   local cbuf = vim.api.nvim_get_current_buf()
 
   local last_chat_file = self.state:get_last_chat()
-  if last_chat_file and vim.fn.filereadable(last_chat_file) ~= 1 then
-    -- skip rest since new chat will handle snippet on it's own
+  if not last_chat_file or vim.fn.filereadable(last_chat_file) ~= 1 then
+    logger.info("No previous chat found; creating a new chat.")
     self:chat_new(params)
     return
   end
@@ -1237,6 +1232,26 @@ end
 
 -- Retries the last command action.
 ---@param params table Parameters for retrying.
+--- Undoes the last inline edit only if it was actually applied and untouched since.
+---@return boolean undone
+function ChatHandler:undo_last_applied()
+  local applied_buf = self.history.last_applied_buf
+  local applied_tick = self.history.last_applied_tick
+  if
+    applied_buf
+    and applied_tick
+    and applied_buf == vim.api.nvim_get_current_buf()
+    and vim.api.nvim_buf_is_valid(applied_buf)
+    and vim.api.nvim_buf_get_changedtick(applied_buf) == applied_tick
+  then
+    vim.api.nvim_command("normal! u")
+    self.history.last_applied_buf = nil
+    self.history.last_applied_tick = nil
+    return true
+  end
+  return false
+end
+
 function ChatHandler:retry(params)
   if self.history.last_line1 == nil and self.history.last_line2 == nil then
     return logger.error("No history available to retry", { history = self.history })
@@ -1245,7 +1260,7 @@ function ChatHandler:retry(params)
   if not template then
     return
   end
-  vim.api.nvim_command("normal! u")
+  self:undo_last_applied()
   logger.debug("ChatHandler:retry", { history = self.history })
   params.line1 = self.history.last_line1
   params.line2 = self.history.last_line2
@@ -1264,7 +1279,7 @@ function ChatHandler:edit(params)
   if not template then
     return
   end
-  vim.api.nvim_command("normal! u")
+  self:undo_last_applied()
   logger.debug("ChatHandler:edit", { history = self.history })
   params.line1 = self.history.last_line1
   params.line2 = self.history.last_line2
@@ -1489,6 +1504,13 @@ function ChatHandler:prompt(params, target, model_obj, prompt, template, reset_h
         handler = ResponseHandler
           :new(self.queries, buf, win, insert_line, true, prefix, cursor and not self.options.chat_free_cursor)
           :create_handler()
+        on_exit = function(qid)
+          local qt = self.queries:get(qid)
+          if qt and not qt.error_occurred and not qt.cancelled and vim.api.nvim_buf_is_valid(buf) then
+            self.history.last_applied_buf = buf
+            self.history.last_applied_tick = vim.api.nvim_buf_get_changedtick(buf)
+          end
+        end
       end
     elseif target == ui.Target.popup then
       self:toggle_close(self._toggle_kind.popup)

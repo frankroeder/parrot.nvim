@@ -160,4 +160,65 @@ describe("ChatHandler chat files", function()
       vim.fn.delete(sibling, "rf")
     end)
   end)
+
+  describe("chat_paste, context, and retry/edit safety", function()
+    it("chat_paste creates a new chat instead of crashing when no previous chat exists", function()
+      local new_called = false
+      handler.chat_new = function()
+        new_called = true
+      end
+      assert.is_nil(handler.state:get_last_chat())
+      assert.has_no.errors(function()
+        handler:chat_paste({ range = 2, line1 = 1, line2 = 1, args = "" })
+      end)
+      assert.is_true(new_called)
+    end)
+
+    it("context opens the current repo .parrot.md even if another repo's .parrot.md is loaded", function()
+      local futils = require("parrot.file_utils")
+      local other_dir = vim.fn.tempname() .. "_other_repo"
+      local cur_dir = vim.fn.tempname() .. "_cur_repo"
+      vim.fn.mkdir(other_dir, "p")
+      vim.fn.mkdir(cur_dir, "p")
+      local other_ctx = other_dir .. "/.parrot.md"
+      vim.fn.writefile({ "other repo" }, other_ctx)
+      local other_buf = vim.api.nvim_create_buf(true, false)
+      vim.api.nvim_buf_set_name(other_buf, other_ctx)
+
+      local orig_find_git_root = futils.find_git_root
+      futils.find_git_root = function()
+        return cur_dir
+      end
+      local opened
+      handler.open_buf = function(_, file_name)
+        opened = file_name
+        return vim.api.nvim_get_current_buf()
+      end
+
+      handler:context({ args = "", range = 0 })
+
+      futils.find_git_root = orig_find_git_root
+      vim.api.nvim_buf_delete(other_buf, { force = true })
+      vim.fn.delete(other_dir, "rf")
+      vim.fn.delete(cur_dir, "rf")
+
+      assert.equals(cur_dir .. "/.parrot.md", opened)
+    end)
+
+    it("undo_last_applied does not undo user edits when no preview was applied or user edited afterwards", function()
+      local buf = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_win_set_buf(0, buf)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "original" })
+      -- No edit was applied (e.g. user quit preview)
+      assert.is_false(handler:undo_last_applied())
+
+      -- Simulate an applied edit followed by a user edit
+      handler.history.last_applied_buf = buf
+      handler.history.last_applied_tick = vim.api.nvim_buf_get_changedtick(buf)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "user manual edit" })
+      assert.is_false(handler:undo_last_applied())
+      assert.are.same({ "user manual edit" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      vim.api.nvim_buf_delete(buf, { force = true })
+    end)
+  end)
 end)
