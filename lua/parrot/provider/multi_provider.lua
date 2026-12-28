@@ -22,6 +22,9 @@ local utils = require("parrot.utils")
 local MultiProvider = {}
 MultiProvider.__index = MultiProvider
 
+-- How long a command-table api_key may run before it is killed.
+MultiProvider.api_key_command_timeout_ms = 10000
+
 -- Default OpenAI-style implementation
 local defaults = {
   headers = function(self)
@@ -36,19 +39,21 @@ local defaults = {
       message.content = message.content:gsub("^%s*(.-)%s*$", "%1")
     end
 
-    -- OpenAI reasoning models (o1, o3, o4) have specific parameter requirements
-    -- These models don't support system prompts or certain sampling parameters
+    -- OpenAI reasoning and GPT-5 models expect the "developer" role instead of "system"
+    -- and reject unsupported sampling parameters when reasoning is active.
     -- See: https://platform.openai.com/docs/guides/reasoning
-    if payload.model and string.match(payload.model, "^o[134]") then
-      -- Remove system prompt as it's not supported by reasoning models
-      if payload.messages[1] and payload.messages[1].role == "system" then
-        table.remove(payload.messages, 1)
+    if payload.model and (string.match(payload.model, "^o%d") or string.match(payload.model, "^gpt%-5")) then
+      for _, message in ipairs(payload.messages) do
+        if message.role == "system" then
+          message.role = "developer"
+        end
       end
-      -- Set fixed values for parameters that reasoning models don't support
-      payload.temperature = 1
-      payload.top_p = 1
-      payload.presence_penalty = 0
-      payload.frequency_penalty = 0
+      if payload.reasoning_effort ~= "none" then
+        payload.temperature = nil
+        payload.top_p = nil
+        payload.presence_penalty = nil
+        payload.frequency_penalty = nil
+      end
       payload.logprobs = nil
       payload.logit_bias = nil
       payload.top_logprobs = nil
@@ -207,25 +212,31 @@ local defaults = {
         end
       end
 
-      local command = table.concat(api_key, " ")
-      -- Use a timeout to prevent hanging on command execution
-      local handle = io.popen(command) -- Capture stderr as well
-      if handle then
-        local resolved_key = handle:read("*a")
-        handle:close()
-
-        -- Clean up the resolved key
-        resolved_key = resolved_key:gsub("%s+$", ""):gsub("^%s+", "")
-        if resolved_key == "" then
-          logger.error("Error verifying API key for provider " .. self.name .. ": command returned empty result")
-          return false
-        end
-
-        return resolved_key
-      else
-        logger.error("Error verifying API key for provider " .. self.name .. ": failed to execute command")
+      -- argv only: joining with spaces would run a shell and split arguments
+      local timeout = self.api_key_command_timeout_ms or MultiProvider.api_key_command_timeout_ms
+      local ok, system_obj = pcall(vim.system, api_key, { text = true })
+      if not ok or not system_obj then
+        logger.error(
+          "Error verifying API key for provider " .. self.name .. ": failed to execute command: " .. tostring(system_obj)
+        )
         return false
       end
+
+      local completed = system_obj:wait(timeout)
+      if not completed or completed.code ~= 0 then
+        logger.error(
+          "Error verifying API key for provider " .. self.name .. ": command failed or timed out"
+        )
+        return false
+      end
+
+      local resolved_key = (completed.stdout or ""):gsub("%s+$", ""):gsub("^%s+", "")
+      if resolved_key == "" then
+        logger.error("Error verifying API key for provider " .. self.name .. ": command returned empty result")
+        return false
+      end
+
+      return resolved_key
     elseif type(api_key) == "string" and api_key:match("%S") then
       -- Trim surrounding whitespace from API key
       return api_key:gsub("^%s*(.-)%s*$", "%1")
@@ -257,16 +268,28 @@ local defaults = {
       return ids
     end
 
-    local cmd = { "curl", unpack(args) }
+    local safe_args, cleanup = utils.prepare_curl_args(args)
+    local cmd = { "curl", unpack(safe_args) }
     if not callback then
-      return parse(vim.system(cmd, { text = true }):wait(5000).stdout)
+      local ok, res = pcall(function()
+        return vim.system(cmd, { text = true }):wait(5000)
+      end)
+      cleanup()
+      return parse(ok and res and res.stdout or "")
     end
-    vim.system(cmd, { text = true, timeout = 5000 }, function(res)
+    local ok = pcall(vim.system, cmd, { text = true, timeout = 5000 }, function(res)
+      cleanup()
       -- on_exit runs in a fast event; parse (user process_onexit) and callback on the main loop
       vim.schedule(function()
         callback(parse(res.stdout))
       end)
     end)
+    if not ok then
+      cleanup()
+      vim.schedule(function()
+        callback(self.models)
+      end)
+    end
     return {}
   end,
 }
@@ -287,6 +310,7 @@ function MultiProvider:new(config)
   self.name = config.name
   self.endpoint = config.endpoint
   self.model_endpoint = config.model_endpoint or ""
+  self._api_key_source = config.api_key
   self.api_key = config.api_key
   if config.model then
     self.models = type(config.model) == "string" and { config.model } or config.model
@@ -468,10 +492,19 @@ end
 
 -- Returns the curl parameters for the API request
 ---@return table
+function MultiProvider:_resolve_current_api_key()
+  local src = self._api_key_source
+  return self:resolve_api_key((type(src) == "table" or type(src) == "function") and src or self.api_key)
+end
+
 function MultiProvider:curl_params()
-  local api_key = self:resolve_api_key(self.api_key)
+  local api_key = self:_resolve_current_api_key()
   if not api_key then
     return {}
+  end
+  -- headers concatenate self.api_key; a command table or function must already be a string
+  if type(api_key) == "string" then
+    self.api_key = api_key
   end
 
   -- Handle endpoint as function or string
@@ -503,7 +536,7 @@ end
 -- Verifies the API key or executes a routine to retrieve it
 ---@return boolean
 function MultiProvider:verify()
-  local resolved_key = self:resolve_api_key(self.api_key)
+  local resolved_key = self:_resolve_current_api_key()
   if resolved_key then
     self.api_key = resolved_key
     return true

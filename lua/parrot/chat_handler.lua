@@ -305,13 +305,8 @@ function ChatHandler:prepare_commands()
     -- uppercase first letter
     local command = name:gsub("^%l", string.upper)
 
-    local model_obj = self:get_model("command")
-    -- popup is like ephemeral one off chat
-    if target == ui.Target.popup then
-      model_obj = self:get_model("chat")
-    end
-
     local cmd = function(params)
+      local model_obj = self:get_model(target == ui.Target.popup and "chat" or "command")
       local template = self.options.template_command
       if params.range == 2 then
         local key = ui.template_key_for_target(target)
@@ -319,7 +314,7 @@ function ChatHandler:prepare_commands()
       end
       local cmd_prefix = Placeholders:render_from_list(
         self.options.command_prompt_prefix_template,
-        { ["{{llm}}"] = self:get_model("command").name }
+        { ["{{llm}}"] = (self:get_model("command").name or "") }
       )
       self:prompt(params, target, model_obj, cmd_prefix, utils.trim(template), true)
     end
@@ -382,9 +377,13 @@ function ChatHandler:Cmd(params)
       end,
       vim.schedule_wrap(function(qid)
         local qt = self.queries:get(qid)
+        local error_occurred = (not qt) or qt.error_occurred or false
         if self.options.enable_spinner and spinner then
-          local error_occurred = qt and qt.error_occurred or false
           spinner:stop(error_occurred)
+        end
+        if error_occurred then
+          vim.cmd("doautocmd User PrtDone")
+          return
         end
         -- Clean the full response at the end
         local clean_response = full_response
@@ -513,18 +512,12 @@ function ChatHandler:context(params)
 
   local cbuf = vim.api.nvim_get_current_buf()
 
-  local file_name = ""
-  local buf = utils.get_buffer(".parrot.md")
-  if buf then
-    file_name = vim.api.nvim_buf_get_name(buf)
-  else
-    local git_root = futils.find_git_root()
-    if git_root == "" then
-      logger.warning("Not in a git repository")
-      return
-    end
-    file_name = git_root .. "/.parrot.md"
+  local git_root = futils.find_git_root()
+  if git_root == "" then
+    logger.warning("Not in a git repository")
+    return
   end
+  local file_name = utils.path_join(git_root, ".parrot.md")
 
   if vim.fn.filereadable(file_name) ~= 1 then
     vim.fn.writefile({ "Additional context is provided below.", "" }, file_name)
@@ -535,7 +528,7 @@ function ChatHandler:context(params)
     params.args = self.options.toggle_target
   end
   local target = chatutils.resolve_buf_target(params)
-  buf = self:open_buf(file_name, target, self._toggle_kind.context, true)
+  local buf = self:open_buf(file_name, target, self._toggle_kind.context, true)
 
   if params.range == 2 then
     utils.append_selection(params, cbuf, buf, utils.trim(self.options.template_selection))
@@ -586,10 +579,11 @@ function ChatHandler:open_buf(file_name, target, kind, toggle)
       self:toggle_add(self._toggle_kind.popup, { win = win, buf = buf, close = close })
     end
 
+    local escaped = vim.fn.fnameescape(file_name)
     if old_buf == nil then
       -- read file into buffer and force write it
-      vim.api.nvim_command("silent 0read " .. file_name)
-      vim.api.nvim_command("silent file " .. file_name)
+      vim.api.nvim_command("silent 0read " .. escaped)
+      vim.api.nvim_command("silent file " .. escaped)
       vim.api.nvim_set_option_value("filetype", "markdown", { buf = buf })
     else
       -- move cursor to the beginning of the file and scroll to the end
@@ -601,13 +595,13 @@ function ChatHandler:open_buf(file_name, target, kind, toggle)
     vim.api.nvim_buf_set_lines(buf, last_content_line, -1, false, {})
     -- insert a new line at the end of the file
     vim.api.nvim_buf_set_lines(buf, -1, -1, false, { "" })
-    vim.api.nvim_command("silent write! " .. file_name)
+    vim.api.nvim_command("silent write! " .. escaped)
   elseif target == ui.BufTarget.split then
-    vim.api.nvim_command("split " .. file_name)
+    vim.api.nvim_command("split " .. vim.fn.fnameescape(file_name))
   elseif target == ui.BufTarget.vsplit then
-    vim.api.nvim_command("vsplit " .. file_name)
+    vim.api.nvim_command("vsplit " .. vim.fn.fnameescape(file_name))
   elseif target == ui.BufTarget.tabnew then
-    vim.api.nvim_command("tabnew " .. file_name)
+    vim.api.nvim_command("tabnew " .. vim.fn.fnameescape(file_name))
   else
     -- is it already open in a buffer?
     for _, b in ipairs(vim.api.nvim_list_bufs()) do
@@ -622,7 +616,7 @@ function ChatHandler:open_buf(file_name, target, kind, toggle)
     end
 
     -- open in new buffer
-    vim.api.nvim_command("edit " .. file_name)
+    vim.api.nvim_command("edit " .. vim.fn.fnameescape(file_name))
   end
 
   buf = vim.api.nvim_get_current_buf()
@@ -766,8 +760,8 @@ function ChatHandler:chat_paste(params)
   local cbuf = vim.api.nvim_get_current_buf()
 
   local last_chat_file = self.state:get_last_chat()
-  if last_chat_file and vim.fn.filereadable(last_chat_file) ~= 1 then
-    -- skip rest since new chat will handle snippet on it's own
+  if not last_chat_file or vim.fn.filereadable(last_chat_file) ~= 1 then
+    logger.info("No previous chat found; creating a new chat.")
     self:chat_new(params)
     return
   end
@@ -800,8 +794,9 @@ function ChatHandler:chat_delete()
   local buf = vim.api.nvim_get_current_buf()
   local file_name = vim.api.nvim_buf_get_name(buf)
 
-  -- check if file is in the chat dir (resolved paths: chat_dir may be a symlink)
-  if not utils.starts_with(utils.resolve_path(file_name), utils.resolve_path(self.options.chat_dir)) then
+  -- trailing separator: a sibling like `chats_old` is not inside `chats`
+  local chat_root = utils.resolve_path(self.options.chat_dir):gsub("/$", "") .. "/"
+  if not utils.starts_with(utils.resolve_path(file_name), chat_root) then
     logger.warning("File is not in expected chat dir", { file_name = file_name })
     return
   end
@@ -894,7 +889,7 @@ function ChatHandler:_chat_respond(params)
 
   -- add completion context
   if self.has_completion then
-    conversation:map_content(insert_contexts)
+    conversation:map_content(insert_contexts, "user")
   end
 
   -- determine chat params or fallback to {}
@@ -918,7 +913,7 @@ function ChatHandler:_chat_respond(params)
     vim.schedule_wrap(function(qid)
       local qt = self.queries:get(qid)
       if self.options.enable_spinner and spinner then
-        local error_occurred = qt and qt.error_occurred or false
+        local error_occurred = (not qt) or qt.error_occurred or false
         spinner:stop(error_occurred)
       end
       -- the chat may have been deleted while the response was finishing
@@ -945,8 +940,8 @@ function ChatHandler:_chat_respond(params)
       utils.undojoin(buf)
       vim.api.nvim_buf_set_lines(buf, -1, -1, false, { "" })
 
-      -- if topic is "?" and provider has a topic config, then generate it
-      if headers.topic == "?" then
+      -- if topic is "?" and provider has a topic config, then generate it (skip on error)
+      if headers.topic == "?" and not qt.error_occurred then
         local topic_prov = model_obj.provider
         local cfg = self.providers[topic_prov.name] or {}
         if cfg.topic and cfg.topic.model then
@@ -1048,7 +1043,8 @@ function ChatHandler:chat_finder()
   end
 
   if has_fzf then
-    local actions = require("fzf-lua").defaults.actions.files
+    -- copy: defaults.actions.files is shared by every fzf-lua files picker
+    local actions = vim.tbl_extend("force", {}, require("fzf-lua").defaults.actions.files)
     actions["ctrl-p"] = function(selected)
       local filename = filename_from_selection(selected)
       return self:open_buf(self.options.chat_dir .. "/" .. filename, ui.BufTarget.popup, self._toggle_kind.chat, false)
@@ -1235,6 +1231,26 @@ end
 
 -- Retries the last command action.
 ---@param params table Parameters for retrying.
+--- Undoes the last inline edit only if it was actually applied and untouched since.
+---@return boolean undone
+function ChatHandler:undo_last_applied()
+  local applied_buf = self.history.last_applied_buf
+  local applied_tick = self.history.last_applied_tick
+  if
+    applied_buf
+    and applied_tick
+    and applied_buf == vim.api.nvim_get_current_buf()
+    and vim.api.nvim_buf_is_valid(applied_buf)
+    and vim.api.nvim_buf_get_changedtick(applied_buf) == applied_tick
+  then
+    vim.api.nvim_command("normal! u")
+    self.history.last_applied_buf = nil
+    self.history.last_applied_tick = nil
+    return true
+  end
+  return false
+end
+
 function ChatHandler:retry(params)
   if self.history.last_line1 == nil and self.history.last_line2 == nil then
     return logger.error("No history available to retry", { history = self.history })
@@ -1243,7 +1259,7 @@ function ChatHandler:retry(params)
   if not template then
     return
   end
-  vim.api.nvim_command("normal! u")
+  self:undo_last_applied()
   logger.debug("ChatHandler:retry", { history = self.history })
   params.line1 = self.history.last_line1
   params.line2 = self.history.last_line2
@@ -1262,7 +1278,7 @@ function ChatHandler:edit(params)
   if not template then
     return
   end
-  vim.api.nvim_command("normal! u")
+  self:undo_last_applied()
   logger.debug("ChatHandler:edit", { history = self.history })
   params.line1 = self.history.last_line1
   params.line2 = self.history.last_line2
@@ -1487,6 +1503,13 @@ function ChatHandler:prompt(params, target, model_obj, prompt, template, reset_h
         handler = ResponseHandler
           :new(self.queries, buf, win, insert_line, true, prefix, cursor and not self.options.chat_free_cursor)
           :create_handler()
+        on_exit = function(qid)
+          local qt = self.queries:get(qid)
+          if qt and not qt.error_occurred and not qt.cancelled and vim.api.nvim_buf_is_valid(buf) then
+            self.history.last_applied_buf = buf
+            self.history.last_applied_tick = vim.api.nvim_buf_get_changedtick(buf)
+          end
+        end
       end
     elseif target == ui.Target.popup then
       self:toggle_close(self._toggle_kind.popup)
@@ -1556,7 +1579,7 @@ function ChatHandler:prompt(params, target, model_obj, prompt, template, reset_h
 
     -- add completion context
     if self.has_completion then
-      conversation:map_content(insert_contexts)
+      conversation:map_content(insert_contexts, "user")
     end
 
     -- determine command params or fallback to {}
@@ -1567,14 +1590,14 @@ function ChatHandler:prompt(params, target, model_obj, prompt, template, reset_h
       payload.acp_cwd_buf = src_buf -- the agent works in the edited file's repo (`buf` may be a popup now)
     end
     self:query(
-      nil,
+      src_buf,
       prov,
       payload,
       handler,
       vim.schedule_wrap(function(qid)
         local qt = self.queries:get(qid)
         if self.options.enable_spinner and spinner then
-          local error_occurred = qt and qt.error_occurred or false
+          local error_occurred = (not qt) or qt.error_occurred or false
           spinner:stop(error_occurred)
         end
         -- Call the custom on_exit handler if it exists
@@ -1793,6 +1816,9 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
       type = type(handler),
       handler = handler,
     })
+    if on_exit then
+      on_exit(nil)
+    end
     return
   end
 
@@ -1803,8 +1829,11 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
   if not provider:verify() then
     logger.error("Provider verification failed", {
       method = "ChatHandler:query",
-      provider = provider,
+      provider = provider.name,
     })
+    if on_exit then
+      on_exit(nil)
+    end
     return
   end
 
@@ -1830,6 +1859,7 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
   local args = {
     "--no-buffer",
     "--silent",
+    "--fail-with-body",
     "-d",
     "@-",
   }
@@ -1850,8 +1880,9 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
   -- vim.system delivers raw chunks, so collect the full output and split it into lines ourselves
   local stdout_chunks = {}
   local pending = ""
+  local safe_curl_params, cleanup_curl_cfg = utils.prepare_curl_args(curl_params)
   local job
-  job = vim.system({ "curl", unpack(curl_params) }, {
+  local spawn_ok, spawned = pcall(vim.system, { "curl", unpack(safe_curl_params) }, {
     stdin = json_payload,
     stdout = function(_, data)
       logger.debug("ChatHandler:query on_stdout", {
@@ -1885,6 +1916,7 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
       end
     end,
   }, function(res)
+    cleanup_curl_cfg()
     -- the process is gone; drop it before any early return below
     self.pool:remove(job.pid)
     local result = table.concat(stdout_chunks)
@@ -1892,6 +1924,9 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
       response = result,
     })
     if res.code ~= 0 then
+      pcall(function()
+        provider:process_onexit(result)
+      end)
       logger.error("ChatHandler:query curl failed", {
         exit_code = res.code,
         response = result,
@@ -1934,6 +1969,19 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
       end)
     end
   end)
+  if not spawn_ok then
+    cleanup_curl_cfg()
+    logger.error("ChatHandler:query failed to spawn curl: " .. tostring(spawned))
+    local qt = self.queries:get(qid)
+    if qt then
+      qt.error_occurred = true
+    end
+    if on_exit then
+      on_exit(qid)
+    end
+    return
+  end
+  job = spawned
 
   -- Determine target type for better tracking
   local target_type = "unknown"

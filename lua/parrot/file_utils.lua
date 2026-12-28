@@ -33,25 +33,34 @@ end
 ---@param tbl table # the table to be stored
 ---@param file_path string # the file path where the table will be stored as json
 M.table_to_file = function(tbl, file_path)
-  local file, err = io.open(file_path, "w")
-  if not file then
-    logger.error(string.format("Failed to open file for writing: %s", file_path))
-    return
-  end
-
+  -- Encode before touching the filesystem so encoding failures never truncate an existing file
   local ok, json_str = pcall(vim.json.encode, tbl)
   if not ok then
     logger.error("Failed to encode table to JSON.")
-    file:close()
     return
   end
 
-  ok, err = pcall(file.write, file, json_str)
-  if not ok then
-    logger.error(string.format("Failed to write data to file: %s", err))
+  local uv = vim.uv or vim.loop
+  local tmp_path = string.format("%s.tmp.%d.%d", file_path, uv.os_getpid(), math.random(1, 1000000))
+  local file, err = io.open(tmp_path, "w")
+  if not file then
+    logger.error(string.format("Failed to open file for writing: %s (%s)", file_path, tostring(err)))
+    return
   end
 
+  local write_ok, write_err = file:write(json_str)
   file:close()
+  if not write_ok then
+    pcall(uv.fs_unlink, tmp_path)
+    logger.error(string.format("Failed to write data to file: %s", tostring(write_err)))
+    return
+  end
+
+  local renamed, rename_err = uv.fs_rename(tmp_path, file_path)
+  if not renamed then
+    pcall(uv.fs_unlink, tmp_path)
+    logger.error(string.format("Failed to atomically replace file %s: %s", file_path, tostring(rename_err)))
+  end
 end
 
 -- helper function to find the root directory of the current git repository
@@ -60,7 +69,9 @@ end
 M.find_git_root = function(start_dir)
   local cwd = start_dir or vim.fn.expand("%:p:h")
   while cwd ~= "" do
-    if vim.fn.isdirectory(cwd .. "/.git") == 1 then
+    -- a worktree or submodule has a `.git` file (`gitdir: ...`), not a directory
+    local git_path = cwd .. "/.git"
+    if vim.fn.isdirectory(git_path) == 1 or vim.fn.filereadable(git_path) == 1 then
       return cwd
     end
     local parent = vim.fn.fnamemodify(cwd, ":h")

@@ -62,11 +62,14 @@ function Conversation:count()
   return #self.messages
 end
 
---- Applies fn to the content of every message.
+--- Applies fn to the content of every message, or only messages matching role.
 ---@param fn fun(content: string): string
-function Conversation:map_content(fn)
+---@param role? string # optional role filter ("system", "user", "assistant")
+function Conversation:map_content(fn, role)
   for _, message in ipairs(self.messages) do
-    message.content = fn(message.content)
+    if not role or message.role == role then
+      message.content = fn(message.content)
+    end
   end
 end
 

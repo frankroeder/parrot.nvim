@@ -660,3 +660,69 @@ describe("State", function()
     end)
   end)
 end)
+
+
+describe("State safety, fresh provider, and non-chat fallback", function()
+  local state_dir
+
+  before_each(function()
+    state_dir = vim.fn.tempname()
+    vim.fn.mkdir(state_dir, "p")
+  end)
+
+  after_each(function()
+    vim.fn.delete(state_dir, "rf")
+  end)
+
+  it("get_provider returns live _state after set_provider instead of stale file_state", function()
+    local State = require("parrot.state")
+    local s1 = State:new(state_dir)
+    s1:refresh({ "openai", "anthropic" }, { openai = { "gpt-5" }, anthropic = { "claude-sonnet" } })
+    s1:set_provider("openai", true)
+    s1:save()
+
+    -- Reload from disk so file_state.current_provider.chat == "openai"
+    local s2 = State:new(state_dir)
+    s2:refresh({ "openai", "anthropic" }, { openai = { "gpt-5" }, anthropic = { "claude-sonnet" } })
+    s2:set_provider("anthropic", true)
+    assert.equals("anthropic", s2:get_provider(true))
+  end)
+
+  it("skips redundant disk writes when state has not changed", function()
+    local State = require("parrot.state")
+    local futils = require("parrot.file_utils")
+    local writes = 0
+    local orig = futils.table_to_file
+    futils.table_to_file = function(...)
+      writes = writes + 1
+      return orig(...)
+    end
+
+    local s = State:new(state_dir)
+    s:refresh({ "openai" }, { openai = { "gpt-5" } })
+    assert.equals(1, writes)
+    s:save()
+    s:refresh({ "openai" }, { openai = { "gpt-5" } })
+    assert.equals(1, writes)
+
+    s:set_last_chat("/tmp/chat1.md")
+    s:save()
+    assert.equals(2, writes)
+
+    futils.table_to_file = orig
+  end)
+
+  it("avoids falling back to non-chat embedding/audio models when a saved model disappears", function()
+    local State = require("parrot.state")
+    local s = State:new(state_dir)
+    s.file_state = {
+      openai = { chat_model = "retired-model", command_model = "retired-model", cached_models = {} },
+      current_provider = { chat = "openai", command = "openai" },
+    }
+    s:refresh({ "openai" }, {
+      openai = { "text-embedding-3-small", "whisper-1", "tts-1", "gpt-5-mini" },
+    })
+    assert.equals("gpt-5-mini", s:get_model("openai", "chat"))
+    assert.equals("gpt-5-mini", s:get_model("openai", "command"))
+  end)
+end)

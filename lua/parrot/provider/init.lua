@@ -1,6 +1,7 @@
 local MultiProvider = require("parrot.provider.multi_provider")
 local AcpProvider = require("parrot.provider.acp_provider")
 local logger = require("parrot.logger")
+local utils = require("parrot.utils")
 
 local M = {}
 
@@ -40,7 +41,7 @@ local function validate_provider_config(config)
         table.concat(errors, "\n• ")
       ),
       {
-        provided_config = config,
+        provided_config = utils.redact_sensitive(config),
         missing_fields = errors,
         hint = "Check your provider configuration in your Neovim setup",
       }

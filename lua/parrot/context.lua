@@ -3,6 +3,30 @@ local futils = require("parrot.file_utils")
 local logger = require("parrot.logger")
 local M = {}
 
+local uv = vim.uv or vim.loop
+
+--- Safely resolves a user-supplied path without invoking Vim's expand() or shell evaluation.
+---@param raw_path string
+---@return string
+local function resolve_path(raw_path)
+  local path = raw_path
+  if #path >= 2 and path:sub(1, 1) == '"' and path:sub(-1) == '"' then
+    path = path:sub(2, -2)
+  end
+  if path == "~" then
+    return uv.os_homedir() or path
+  elseif path:sub(1, 2) == "~/" or path:sub(1, 2) == "~\\" then
+    local home = uv.os_homedir()
+    if home then
+      return utils.path_join(home, path:sub(3))
+    end
+  end
+  if path:match("^[/\\]") or path:match("^%a:[/\\]") then
+    return path
+  end
+  return utils.path_join(vim.fn.getcwd(), path)
+end
+
 -- Splits a command string by literal colons.
 function M.cmd_split(cmd)
   if type(cmd) ~= "string" then
@@ -12,8 +36,9 @@ function M.cmd_split(cmd)
   return vim.split(cmd, ":", { plain = true })
 end
 
--- Given a message string, only lines that start (after optional whitespace)
--- with "@file:" or "@buffer:" are treated as commands.
+-- Given a message string, only lines outside fenced code blocks that start
+-- (after optional whitespace) with "@file:", "@buffer:", or "@directory:" are
+-- treated as commands.
 function M.insert_contexts(msg)
   if not msg then
     logger.warning("insert_contexts: received nil message")
@@ -44,16 +69,17 @@ function M.insert_contexts(msg)
   local lines = vim.split(msg, "\n", { plain = true })
   local normal_lines = {}
   local contexts = {}
+  local in_code_block = false
 
   local function add_file_context(filepath, source_info)
     if not filepath or type(filepath) ~= "string" or filepath == "" then
       logger.warning("add_file_context: invalid filepath", { filepath = filepath })
-      return
+      return false
     end
 
     if vim.fn.filereadable(filepath) == 1 then
-      local ok, content = pcall(futils.read_file, filepath)
-      if ok and content and content:match("%S") then
+      local read_ok, content = pcall(futils.read_file, filepath)
+      if read_ok and content and content:match("%S") then
         local ft = vim.filetype.match({ filename = filepath, contents = vim.split(content, "\n") }) or ""
         if filepath:match("%.txt$") then
           ft = ""
@@ -63,6 +89,7 @@ function M.insert_contexts(msg)
           logger.notify("Attached context " .. source_info .. ": " .. vim.fs.basename(filepath))
         end
         table.insert(contexts, { content = content, filetype = ft, name = filepath })
+        return true
       else
         logger.warning("Failed to read file or file is empty", {
           filepath = filepath,
@@ -72,41 +99,50 @@ function M.insert_contexts(msg)
     else
       logger.warning("File not readable", { filepath = filepath })
     end
+    return false
   end
 
   for _, line in ipairs(lines) do
     if type(line) == "string" then
-      -- Check for commands at beginning of the line.
-      local file_cmd = line:match("^%s*@file:(.+)$")
-      local buffer_cmd = line:match("^%s*@buffer:(%S+)$")
-      local dir_cmd = line:match("^%s*@directory:(.+)$")
+      if line:match("^%s*```") then
+        in_code_block = not in_code_block
+      end
+      -- Check for commands at beginning of the line (outside fenced code blocks).
+      local file_cmd = not in_code_block and line:match("^%s*@file:(.+)$") or nil
+      local buffer_cmd = not in_code_block and line:match("^%s*@buffer:(%S+)$") or nil
+      local dir_cmd = not in_code_block and line:match("^%s*@directory:(.+)$") or nil
 
       if file_cmd then
-        local path_arg = file_cmd
-        if path_arg:sub(1, 1) == '"' and path_arg:sub(-1) == '"' then
-          path_arg = path_arg:sub(2, -2)
-        end
+        local resolved = resolve_path(file_cmd)
+        local attached = 0
 
-        local pattern_to_expand
-        if path_arg:match("^[/~$]") or path_arg:match("^%a:[/\\]") then
-          pattern_to_expand = path_arg
-        else
-          local cwd = vim.fn.getcwd()
-          pattern_to_expand = utils.path_join(cwd, path_arg)
-        end
-
-        local ok, files = pcall(vim.fn.expand, pattern_to_expand, false, true)
-        if ok and type(files) == "table" and #files > 0 then
-          for _, filepath in ipairs(files) do
-            if vim.fn.filereadable(filepath) == 1 then
-              add_file_context(filepath, "@file")
+        if resolved:find("`", 1, true) then
+          logger.warning("Rejected unsafe @file path containing backticks", { path = file_cmd })
+        elseif resolved:find("[*?%[]") then
+          local glob_ok, files = pcall(vim.fn.glob, resolved, true, true)
+          if glob_ok and type(files) == "table" and #files > 0 then
+            for _, filepath in ipairs(files) do
+              if vim.fn.filereadable(filepath) == 1 and add_file_context(filepath, "@file") then
+                attached = attached + 1
+              end
             end
+          else
+            logger.warning("Pattern yielded no files or failed expansion", {
+              pattern = resolved,
+              error = not glob_ok and files or nil,
+            })
+          end
+        elseif vim.fn.filereadable(resolved) == 1 then
+          if add_file_context(resolved, "@file") then
+            attached = attached + 1
           end
         else
-          logger.warning("Pattern yielded no files or failed expansion", {
-            pattern = pattern_to_expand,
-            error = not ok and files or nil,
-          })
+          logger.warning("Pattern yielded no files or failed expansion", { pattern = resolved })
+        end
+
+        -- Preserve non-directive lines such as Kotlin @file:JvmName("Foo") annotations.
+        if attached == 0 and file_cmd:match("^[%a_][%w_%.]*%(") then
+          table.insert(normal_lines, line)
         end
       elseif buffer_cmd then
         local buf_nr
@@ -144,50 +180,26 @@ function M.insert_contexts(msg)
           })
         end
       elseif dir_cmd then
-        local path = dir_cmd
-        if path:sub(1, 1) == '"' and path:sub(-1) == '"' then
-          path = path:sub(2, -2)
-        end
-
-        local ok_expand, dir_path = pcall(vim.fn.expand, path)
-        if ok_expand then
-          if vim.fn.isdirectory(dir_path) == 1 then
-            local ok_glob, files = pcall(vim.fn.glob, dir_path .. "/*", true, true)
-            if ok_glob and type(files) == "table" then
-              for _, file in ipairs(files) do
-                if vim.fn.filereadable(file) == 1 then
-                  local ok, content = pcall(futils.read_file, file)
-                  if ok and content and content:match("%S") then
-                    local ft = vim.filetype.match({ filename = file, contents = vim.split(content, "\n") }) or ""
-                    if file:match("%.txt$") then
-                      ft = ""
-                    end
-                    content = content:gsub("\n+$", "")
-                    if show_hints then
-                      logger.notify(
-                        "Attached context @directory: " .. vim.fs.basename(dir_path) .. " - " .. vim.fs.basename(file)
-                      )
-                    end
-                    table.insert(contexts, { content = content, filetype = ft, name = file })
-                  else
-                    logger.debug("Failed to read file in directory", { file = file })
-                  end
-                end
-              end
-            else
-              logger.warning("Failed to glob directory", {
-                dir_path = dir_path,
-                error = not ok_glob and files or nil,
-              })
+        local dir_path = resolve_path(dir_cmd)
+        if dir_path:find("`", 1, true) then
+          logger.warning("Rejected unsafe @directory path containing backticks", { path = dir_cmd })
+        elseif vim.fn.isdirectory(dir_path) == 1 then
+          local entries = {}
+          for name, kind in vim.fs.dir(dir_path) do
+            if not name:match("^%.") and (kind == "file" or kind == "link") then
+              table.insert(entries, name)
             end
-          else
-            logger.warning("Directory not found or not accessible", {
-              dir_path = dir_path,
-              exists = vim.fn.isdirectory(dir_path),
-            })
+          end
+          table.sort(entries)
+          local label = "@directory: " .. vim.fs.basename(dir_path)
+          for _, name in ipairs(entries) do
+            add_file_context(utils.path_join(dir_path, name), label)
           end
         else
-          logger.warning("Failed to expand directory path", { path = path, error = dir_path })
+          logger.warning("Directory not found or not accessible", {
+            dir_path = dir_path,
+            exists = vim.fn.isdirectory(dir_path),
+          })
         end
       else
         -- Regular line, include in the message.

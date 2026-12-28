@@ -161,13 +161,7 @@ local defaults = {
   hooks = {
     Info = function(plugin, params)
       local bufnr = vim.api.nvim_create_buf(false, true)
-      local copy = vim.deepcopy(plugin)
-      for provider, _ in pairs(copy.providers) do
-        local s = copy.providers[provider].api_key
-        if s and type(s) == "string" then
-          copy.providers[provider].api_key = s:sub(1, 3) .. string.rep("*", #s - 6) .. s:sub(-3)
-        end
-      end
+      local copy = utils.redact_sensitive(plugin)
       local plugin_info = string.format("Plugin structure:\n%s", vim.inspect(copy))
       local params_info = string.format("Command params:\n%s", vim.inspect(params))
       local lines = vim.split(plugin_info .. "\n" .. params_info, "\n")
@@ -317,8 +311,9 @@ function M.setup(opts)
 
   math.randomseed(os.time())
 
-  M.options = vim.tbl_deep_extend("force", {}, defaults, opts or {})
-  M.providers = opts.providers -- M.merge_providers(defaults.providers, opts.providers)
+  opts = opts or {}
+  M.options = vim.tbl_deep_extend("force", {}, defaults, opts)
+  M.providers = type(opts.providers) == "table" and opts.providers or {}
   -- Ensure each provider has params for chat and command, defaulting to OpenAI-style params or empty
   -- local default_params = (defaults.providers.openai and defaults.providers.openai.params) or { chat = {}, command = {} }
   -- for _, prov in pairs(M.providers) do
@@ -347,43 +342,53 @@ function M.setup(opts)
     end
   end
 
-  M.available_providers = vim.tbl_keys(M.providers)
-
   -- Initialize state early to enable caching
   local temp_state = State:new(M.options.state_dir)
 
-  -- Clean up cache for removed providers
-  temp_state:cleanup_cache(M.available_providers)
-
+  local valid_providers = {}
   local available_models = {}
   local stale_providers = {}
 
-  -- Check each provider individually; stale model caches are refreshed in the background below
-  for _, prov_name in ipairs(M.available_providers) do
-    -- Create the new provider config format
-    local provider_config = vim.tbl_deep_extend("force", {
-      name = prov_name,
-    }, M.providers[prov_name])
-    local _prov = init_provider(provider_config)
-
-    -- Use cached model fetching if provider has model_endpoint
-    -- Note: model_cache_expiry_hours = 0 means "use cached models forever, don't fetch new"
-    if _prov:online_model_fetching() and M.options.model_cache_expiry_hours >= 0 then
-      -- Check cache validity for this specific provider
-      local endpoint_hash = utils.generate_endpoint_hash(_prov)
-      if not temp_state:is_cache_valid(prov_name, M.options.model_cache_expiry_hours, endpoint_hash) then
-        table.insert(stale_providers, _prov)
-      end
-
-      -- until then, a stale cache of the same endpoint beats the static models (a saved model stays valid)
-      local cache = vim.tbl_get(temp_state.file_state, prov_name, "cached_models") or {}
-      local cached = cache.endpoint_hash == endpoint_hash and cache.models or {}
-      available_models[prov_name] = #cached > 0 and cached or _prov.models
+  -- Check each provider individually; skip misconfigured providers instead of aborting setup
+  for _, prov_name in ipairs(vim.tbl_keys(M.providers)) do
+    local raw_cfg = M.providers[prov_name]
+    if type(raw_cfg) ~= "table" then
+      M.logger.warning("Skipping provider '" .. tostring(prov_name) .. "': configuration must be a table")
     else
-      -- Fall back to static models for providers without model_endpoint
-      available_models[prov_name] = _prov.models
+      local provider_config = vim.tbl_deep_extend("force", {
+        name = prov_name,
+      }, raw_cfg)
+      local ok, _prov = pcall(init_provider, provider_config)
+      if not ok or not _prov then
+        M.logger.warning("Skipping provider '" .. prov_name .. "' due to configuration error: " .. tostring(_prov))
+      else
+        table.insert(valid_providers, prov_name)
+
+        -- Use cached model fetching if provider has model_endpoint
+        -- Note: model_cache_expiry_hours = 0 means "use cached models forever, don't fetch new"
+        if _prov:online_model_fetching() and M.options.model_cache_expiry_hours >= 0 then
+          -- Check cache validity for this specific provider
+          local endpoint_hash = utils.generate_endpoint_hash(_prov)
+          if not temp_state:is_cache_valid(prov_name, M.options.model_cache_expiry_hours, endpoint_hash) then
+            table.insert(stale_providers, _prov)
+          end
+
+          -- until then, a stale cache of the same endpoint beats the static models (a saved model stays valid)
+          local cache = vim.tbl_get(temp_state.file_state, prov_name, "cached_models") or {}
+          local cached = cache.endpoint_hash == endpoint_hash and cache.models or {}
+          available_models[prov_name] = #cached > 0 and cached or _prov.models
+        else
+          -- Fall back to static models for providers without model_endpoint
+          available_models[prov_name] = _prov.models
+        end
+      end
     end
   end
+
+  M.available_providers = valid_providers
+
+  -- Clean up cache for removed providers
+  temp_state:cleanup_cache(M.available_providers)
 
   -- Now refresh the state with all available models
   temp_state:refresh(M.available_providers, available_models)

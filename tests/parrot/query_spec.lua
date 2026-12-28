@@ -69,4 +69,41 @@ describe("ChatHandler:query curl transport", function()
     assert.equals(1, exits)
     assert.is_true(handler.pool:is_empty())
   end)
+
+  it("passes --fail-with-body and marks query errored on non-zero curl exit", function()
+    local exited_qid
+    handler:query(nil, provider, payload(), function() end, function(qid)
+      exited_qid = qid
+    end)
+
+    assert.is_true(vim.tbl_contains(call.cmd, "--fail-with-body"))
+    call.opts.stdout(nil, '{"error":{"message":"Unauthorized"}}')
+    call.opts.stdout(nil, nil)
+    call.on_exit({ code = 22, stderr = "" })
+
+    assert.is_not_nil(exited_qid)
+    local qt = handler.queries:get(exited_qid)
+    assert.is_true(qt.error_occurred)
+  end)
+
+  it("invokes on_exit(nil) when provider:verify() fails so callers can stop spinners", function()
+    local bad_provider = MultiProvider:new({
+      name = "bad",
+      endpoint = "http://127.0.0.1:1/v1/chat/completions",
+      api_key = function()
+        return false
+      end,
+      models = { "m" },
+    })
+    local called = false
+    local got_qid = "unset"
+    handler:query(nil, bad_provider, payload(), function() end, function(qid)
+      called = true
+      got_qid = qid
+    end)
+
+    assert.is_true(called)
+    assert.is_nil(got_qid)
+    assert.is_nil(call)
+  end)
 end)

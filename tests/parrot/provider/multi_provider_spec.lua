@@ -776,12 +776,22 @@ describe("MultiProvider", function()
     end)
 
     describe("default fetch via curl", function()
-      local original_system, calls
+      local original_system, calls, cfg_contents
       before_each(function()
         original_system = vim.system
         calls = {}
+        cfg_contents = {}
         vim.system = function(cmd, opts)
           table.insert(calls, cmd)
+          for i, arg in ipairs(cmd) do
+            if arg == "-K" and cmd[i + 1] then
+              local f = io.open(cmd[i + 1], "r")
+              if f then
+                table.insert(cfg_contents, f:read("*a"))
+                f:close()
+              end
+            end
+          end
           return {
             wait = function()
               return { code = 0, stdout = '{"data":[{"id":"m1"},{"id":"m2"}]}' }
@@ -804,14 +814,16 @@ describe("MultiProvider", function()
         })
       end
 
-      it("passes provider curl_params and headers to curl", function()
+      it("passes provider curl_params and headers to curl via -K config without leaking key in argv", function()
         local models = new_provider("https://api.test.com/v1/models"):get_available_models()
         assert.are.same({ "m1", "m2" }, models)
         local cmd = calls[1]
         assert.equals("curl", cmd[1])
         assert.equals("https://api.test.com/v1/models", cmd[2])
         assert.are.same({ "-k", "--noproxy", "*" }, { cmd[3], cmd[4], cmd[5] })
-        assert.is_true(vim.tbl_contains(cmd, "Authorization: Bearer secret"))
+        assert.is_false(vim.tbl_contains(cmd, "Authorization: Bearer secret"))
+        assert.is_true(vim.tbl_contains(cmd, "-K"))
+        assert.truthy(cfg_contents[1] and cfg_contents[1]:find("Authorization: Bearer secret", 1, true))
       end)
 
       it("does not grow a model_endpoint table across fetches", function()
@@ -822,7 +834,11 @@ describe("MultiProvider", function()
         p:get_available_models()
         p:get_available_models()
         assert.are.same({ "https://api.test.com/v1/models" }, endpoint_args)
-        assert.are.same(calls[1], calls[2])
+        assert.equals(#calls[1], #calls[2])
+        assert.are.same(
+          { calls[1][1], calls[1][2], calls[1][3], calls[1][4], calls[1][5] },
+          { calls[2][1], calls[2][2], calls[2][3], calls[2][4], calls[2][5] }
+        )
       end)
     end)
   end)
@@ -1074,6 +1090,13 @@ describe("MultiProvider", function()
         assert.spy(logger_mock.error).was_called()
       end)
 
+      it("does not execute a string api_key", function()
+        local marker = vim.fn.tempname() .. "_string_key"
+        local key = "echo hi > " .. marker
+        assert.equals(key, provider:resolve_api_key(key))
+        assert.equals(0, vim.fn.filereadable(marker))
+      end)
+
       it("should return false for nil", function()
         local result = provider:resolve_api_key(nil)
         assert.equals(false, result)
@@ -1236,6 +1259,42 @@ describe("MultiProvider", function()
         local result = provider:resolve_api_key(special_command)
         assert.equals("key-with-special_chars.123", result)
       end)
+
+      it("does not run a shell when an argument contains metacharacters", function()
+        local marker = vim.fn.tempname() .. "_api_key_pwned"
+        local payload = "secret; touch " .. marker .. "; echo"
+        local result = provider:resolve_api_key({ "printf", "%s", payload })
+        vim.wait(200)
+        assert.equals(payload, result)
+        assert.equals(0, vim.fn.filereadable(marker))
+      end)
+
+      it("keeps a space inside one argument", function()
+        assert.equals("a b", provider:resolve_api_key({ "printf", "%s", "a b" }))
+      end)
+
+      it("kills a command that exceeds the timeout", function()
+        provider.api_key_command_timeout_ms = 200
+        local started = vim.uv.hrtime()
+        local result = provider:resolve_api_key({ "sleep", "30" })
+        local elapsed_ms = (vim.uv.hrtime() - started) / 1e6
+        provider.api_key_command_timeout_ms = nil
+        assert.is_false(result)
+        assert.is_true(elapsed_ms < 5000)
+        assert.spy(logger_mock.error).was_called()
+      end)
+
+      it("resolves a command table before curl headers are built", function()
+        local keyed = MultiProvider:new({
+          name = "argv-key",
+          endpoint = "https://example.test/v1/chat/completions",
+          api_key = { "printf", "%s", "token-from-argv" },
+          model = { "m" },
+        })
+        local args = table.concat(keyed:curl_params(), "\n")
+        assert.truthy(args:find("Bearer token-from-argv", 1, true))
+        assert.equals("token-from-argv", keyed.api_key)
+      end)
     end)
 
     describe("edge cases and invalid types", function()
@@ -1272,5 +1331,105 @@ describe("MultiProvider", function()
       -- Note: We don't test infinite recursion as it would cause real stack overflow
       -- In practice, Lua would throw a stack overflow error for truly infinite recursion
     end)
+  end)
+end)
+
+
+describe("MultiProvider dynamic api_key and redaction", function()
+  it("re-resolves dynamic function api_key on every request instead of caching forever", function()
+    local counter = 0
+    local provider = MultiProvider:new({
+      name = "dyn",
+      endpoint = "https://api.example.com/v1/chat/completions",
+      api_key = function()
+        counter = counter + 1
+        return "tok-" .. tostring(counter)
+      end,
+      models = { "m1" },
+    })
+
+    assert.is_true(provider:verify())
+    assert.are.equal("tok-1", provider.api_key)
+    local p1 = provider:curl_params()
+    assert.are.equal("tok-2", provider.api_key)
+    assert.is_true(vim.tbl_contains(p1, "Authorization: Bearer tok-2"))
+
+    local p2 = provider:curl_params()
+    assert.are.equal("tok-3", provider.api_key)
+    assert.is_true(vim.tbl_contains(p2, "Authorization: Bearer tok-3"))
+  end)
+
+  it("moves -H auth headers out of curl argv into a 0600 temp config file", function()
+    local utils = require("parrot.utils")
+    local safe, cleanup = utils.prepare_curl_args({
+      "https://api.example.com/v1/chat/completions",
+      "-H",
+      "Authorization: Bearer super-secret-token",
+      "--silent",
+    })
+    for _, arg in ipairs(safe) do
+      assert.is_nil(tostring(arg):find("super-secret-token", 1, true))
+    end
+    local k_idx
+    for idx, arg in ipairs(safe) do
+      if arg == "-K" then
+        k_idx = idx
+      end
+    end
+    assert.is_not_nil(k_idx)
+    local cfg_path = safe[k_idx + 1]
+    local stat = (vim.uv or vim.loop).fs_stat(cfg_path)
+    assert.is_not_nil(stat)
+    assert.are.equal(tonumber("600", 8), bit.band(stat.mode, tonumber("777", 8)))
+    cleanup()
+    assert.is_nil((vim.uv or vim.loop).fs_stat(cfg_path))
+  end)
+end)
+
+
+describe("MultiProvider OpenAI reasoning and GPT-5 preprocessing", function()
+  local provider
+  before_each(function()
+    provider = MultiProvider:new({
+      name = "openai",
+      endpoint = "https://api.openai.com/v1/chat/completions",
+      api_key = "test-key",
+      models = { "o3", "gpt-5.6-luna" },
+    })
+  end)
+
+  it("maps system messages to developer instead of dropping them on o3 and gpt-5 models", function()
+    for _, model in ipairs({ "o3", "o4-mini", "gpt-5", "gpt-5.6-luna" }) do
+      local res = provider:preprocess_payload({
+        model = model,
+        messages = {
+          { role = "system", content = "Follow repo rules." },
+          { role = "user", content = "Hello" },
+        },
+        temperature = 1.1,
+        top_p = 1,
+        logprobs = true,
+      })
+      assert.equals(2, #res.messages)
+      assert.equals("developer", res.messages[1].role)
+      assert.equals("Follow repo rules.", res.messages[1].content)
+      assert.is_nil(res.temperature)
+      assert.is_nil(res.top_p)
+      assert.is_nil(res.logprobs)
+    end
+  end)
+
+  it("preserves sampling params when reasoning_effort is none", function()
+    local res = provider:preprocess_payload({
+      model = "gpt-5.6-luna",
+      reasoning_effort = "none",
+      temperature = 0.7,
+      messages = {
+        { role = "system", content = "Concise." },
+        { role = "user", content = "Hi" },
+      },
+    })
+    assert.equals("developer", res.messages[1].role)
+    assert.equals(0.7, res.temperature)
   end)
 end)

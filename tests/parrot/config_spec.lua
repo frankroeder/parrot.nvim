@@ -61,3 +61,88 @@ describe("config.setup", function()
     assert.is_not_nil(vim.api.nvim_get_commands({}).PrtChatRespond)
   end)
 end)
+
+describe("PrtInfo masking", function()
+  it("masks keys of 6 characters or fewer and does not reveal a longer key", function()
+    local original = vim.api.nvim_get_current_buf()
+    config.hooks.Info({
+      providers = {
+        short = { api_key = "secret" },
+        tiny = { api_key = "zz9" },
+        long = { api_key = "sk-1234567890abcdef" },
+        cmd = { api_key = { "printf", "%s", "not-a-string-key" } },
+      },
+    }, {})
+    local text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+    assert.is_nil(text:find("secret", 1, true))
+    assert.is_nil(text:find("zz9", 1, true))
+    assert.is_nil(text:find("sk-1234567890abcdef", 1, true))
+    assert.truthy(text:find("sk%-", 1, false))
+    assert.truthy(text:find("******", 1, true))
+    assert.truthy(text:find("printf", 1, true))
+    vim.api.nvim_win_set_buf(0, original)
+  end)
+
+  it("masks api_key inside nested current_provider.chat and current_provider.command", function()
+    local original = vim.api.nvim_get_current_buf()
+    config.hooks.Info({
+      providers = {
+        openai = { api_key = "sk-topsecretkey12345" },
+      },
+      chat_handler = {
+        current_provider = {
+          chat = { name = "openai", api_key = "sk-chatsecretkey9876" },
+          command = { name = "openai", api_key = "sk-cmdsecretkey54321" },
+        },
+      },
+    }, {})
+    local text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+    assert.is_nil(text:find("sk-topsecretkey12345", 1, true))
+    assert.is_nil(text:find("sk-chatsecretkey9876", 1, true))
+    assert.is_nil(text:find("sk-cmdsecretkey54321", 1, true))
+    vim.api.nvim_win_set_buf(0, original)
+  end)
+end)
+
+
+describe("config.setup resilience", function()
+  it("works when called with no arguments or an empty table", function()
+    assert.has_no.errors(function()
+      config.setup()
+    end)
+    assert.is_true(config.loaded)
+    assert.equal(2, vim.fn.exists(":PrtChatNew"))
+
+    assert.has_no.errors(function()
+      config.setup({})
+    end)
+    assert.is_true(config.loaded)
+    assert.are.same({}, config.available_providers)
+  end)
+
+  it("skips a misconfigured provider without aborting setup or dropping valid providers", function()
+    assert.has_no.errors(function()
+      config.setup({
+        state_dir = vim.fn.tempname(),
+        chat_dir = vim.fn.tempname(),
+        providers = {
+          broken = {
+            name = "broken",
+            endpoint = "https://api.example.com/v1/chat/completions",
+            -- missing api_key
+            models = { "bad-model" },
+          },
+          good = {
+            name = "good",
+            endpoint = "https://api.example.com/v1/chat/completions",
+            api_key = "valid-key",
+            models = { "good-model" },
+          },
+        },
+      })
+    end)
+    assert.are.same({ "good" }, config.available_providers)
+    assert.are.same({ "good-model" }, config.available_models.good)
+    assert.equal(2, vim.fn.exists(":PrtChatNew"))
+  end)
+end)

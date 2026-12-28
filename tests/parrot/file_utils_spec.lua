@@ -119,6 +119,43 @@ describe("file_utils", function()
       local result = file_utils.find_git_root(nested)
       assert.equal(vim.fn.resolve(temp_dir), vim.fn.resolve(result))
     end)
+
+    it("finds a worktree whose .git entry is a file", function()
+      local repo = vim.fn.tempname() .. "_wt_repo"
+      local worktree = vim.fn.tempname() .. "_wt"
+      vim.fn.mkdir(repo, "p")
+      local function git(args)
+        return vim.system(args, { text = true }):wait()
+      end
+      assert.equals(0, git({ "git", "init", repo }).code)
+      assert.equals(
+        0,
+        git({
+          "git",
+          "-C",
+          repo,
+          "-c",
+          "user.email=parrot@example.com",
+          "-c",
+          "user.name=Parrot Test",
+          "-c",
+          "commit.gpgsign=false",
+          "commit",
+          "--allow-empty",
+          "-m",
+          "init",
+        }).code
+      )
+      assert.equals(0, git({ "git", "-C", repo, "worktree", "add", "--detach", worktree }).code)
+
+      local git_file = worktree .. "/.git"
+      assert.equals(0, vim.fn.isdirectory(git_file))
+      assert.equals(1, vim.fn.filereadable(git_file))
+      assert.equal(vim.fn.resolve(worktree), vim.fn.resolve(file_utils.find_git_root(worktree .. "/nested")))
+
+      vim.fn.delete(worktree, "rf")
+      vim.fn.delete(repo, "rf")
+    end)
   end)
 
   describe("delete_file", function()
@@ -279,5 +316,16 @@ describe("file_utils", function()
 
       vim.cmd("cd " .. original_cwd)
     end)
+  end)
+
+  it("table_to_file preserves existing file if JSON encoding fails", function()
+    local futils = require("parrot.file_utils")
+    local path = vim.fn.tempname() .. ".json"
+    futils.table_to_file({ ok = true }, path)
+    -- Functions cannot be JSON-encoded; existing file must stay intact
+    futils.table_to_file({ bad = function() end }, path)
+    local loaded = futils.file_to_table(path)
+    assert.are.same({ ok = true }, loaded)
+    vim.fn.delete(path)
   end)
 end)

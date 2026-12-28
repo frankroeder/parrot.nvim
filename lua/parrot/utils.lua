@@ -311,7 +311,9 @@ M.is_chat = function(buf, file_name, chat_dir)
 
   -- Compare resolved paths: a buffer name is the real path, so a chat_dir behind a
   -- symlink (e.g. /tmp on macOS) would never match a plain prefix comparison.
-  if not M.starts_with(M.resolve_path(file_name), M.resolve_path(chat_dir)) then
+  -- Trailing separator so a sibling directory (`chats_old`) is not inside `chats`.
+  local root = M.resolve_path(chat_dir):gsub("/$", "") .. "/"
+  if not M.starts_with(M.resolve_path(file_name), root) then
     return false
   end
 
@@ -604,6 +606,107 @@ function M.generate_endpoint_hash(provider)
   end
 
   return string.format("%08x", hash)
+end
+
+
+--- Masks an API key string for safe display/logging.
+---@param s any
+---@return any
+M.mask_api_key = function(s)
+  if type(s) ~= "string" then
+    return s
+  end
+  -- keys of 6 characters or fewer used to leak (`string.rep` of a negative count is "")
+  if #s <= 6 then
+    return "******"
+  end
+  return s:sub(1, 3) .. string.rep("*", #s - 6) .. s:sub(-3)
+end
+
+--- Deep-copies a table while redacting any nested api_key / _api_key_source string fields.
+---@param value any
+---@param seen? table
+---@return any
+M.redact_sensitive = function(value, seen)
+  if type(value) ~= "table" then
+    return value
+  end
+  seen = seen or {}
+  if seen[value] then
+    return seen[value]
+  end
+  local copy = {}
+  seen[value] = copy
+  for k, v in pairs(value) do
+    if (k == "api_key" or k == "_api_key_source") and type(v) == "string" then
+      copy[k] = M.mask_api_key(v)
+    elseif type(v) == "table" then
+      copy[k] = M.redact_sensitive(v, seen)
+    else
+      copy[k] = v
+    end
+  end
+  return copy
+end
+
+--- Moves -H / --header arguments out of curl argv into a 0600 temporary config file (-K)
+--- so API keys and auth headers are not exposed in process listings (ps).
+---@param args table
+---@return table safe_args, fun() cleanup
+M.prepare_curl_args = function(args)
+  local safe_args = {}
+  local headers = {}
+  local i = 1
+  while i <= #args do
+    local arg = args[i]
+    if (arg == "-H" or arg == "--header") and args[i + 1] ~= nil then
+      table.insert(headers, tostring(args[i + 1]))
+      i = i + 2
+    else
+      table.insert(safe_args, arg)
+      i = i + 1
+    end
+  end
+
+  if #headers == 0 then
+    return safe_args, function() end
+  end
+
+  local uv = vim.uv or vim.loop
+  local cfg_path = vim.fn.tempname() .. ".curlcfg"
+  local lines = {}
+  for _, h in ipairs(headers) do
+    local clean = h:gsub("[\r\n]", " "):gsub("\\", "\\\\"):gsub('"', '\\"')
+    table.insert(lines, string.format('header = "%s"', clean))
+  end
+  local payload = table.concat(lines, "\n") .. "\n"
+
+  local fd, open_err = uv.fs_open(cfg_path, "wx", tonumber("600", 8))
+  if not fd then
+    logger.warning("Failed to create curl header config file, falling back to argv", { error = open_err })
+    return args, function() end
+  end
+  local written, write_err = uv.fs_write(fd, payload, 0)
+  uv.fs_close(fd)
+  if not written then
+    pcall(uv.fs_unlink, cfg_path)
+    logger.warning("Failed to write curl header config file, falling back to argv", { error = write_err })
+    return args, function() end
+  end
+
+  table.insert(safe_args, "-K")
+  table.insert(safe_args, cfg_path)
+
+  local cleaned = false
+  local function cleanup()
+    if cleaned then
+      return
+    end
+    cleaned = true
+    pcall(uv.fs_unlink, cfg_path)
+  end
+
+  return safe_args, cleanup
 end
 
 return M
