@@ -5,38 +5,22 @@ local logger = require("parrot.logger")
 local State = {}
 State.__index = State
 
-local NON_CHAT_MODEL_PATTERNS = {
-  "embed",
-  "whisper",
-  "tts",
-  "dall%-e",
-  "moderation",
-  "transcribe",
-  "realtime",
-  "audio",
-  "sora",
-  "rerank",
-  "babbage",
-  "davinci",
-  "image",
+local NON_CHAT_PATTERNS = {
+  "embed", "whisper", "tts", "dall%-e", "moderation", "transcribe",
+  "realtime", "audio", "sora", "rerank", "babbage", "davinci", "image",
 }
-
-local function is_non_chat_model(model_name)
-  if type(model_name) ~= "string" then
-    return false
-  end
-  local lower = model_name:lower()
-  for _, pat in ipairs(NON_CHAT_MODEL_PATTERNS) do
-    if lower:find(pat) then
-      return true
-    end
-  end
-  return false
-end
 
 local function select_fallback_model(models)
   for _, model in ipairs(models) do
-    if not is_non_chat_model(model) then
+    local lower = type(model) == "string" and model:lower() or ""
+    local skip = false
+    for _, pat in ipairs(NON_CHAT_PATTERNS) do
+      if lower:find(pat) then
+        skip = true
+        break
+      end
+    end
+    if not skip then
       return model
     end
   end

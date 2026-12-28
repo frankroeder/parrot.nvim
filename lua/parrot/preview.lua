@@ -45,74 +45,48 @@ end
 ---@return table Diff lines with metadata
 function Preview:create_diff(old_lines, new_lines)
   local diff_lines = {}
+  local function push(kind, prefix, text, old_num, new_num)
+    table.insert(diff_lines, { type = kind, content = prefix .. (text or ""), old_num = old_num, new_num = new_num })
+  end
 
-  -- Treat single empty string on old side (append/prepend) as pure additions
-  if #old_lines == 1 and old_lines[1] == "" and (#new_lines > 1 or (new_lines[1] and new_lines[1] ~= "")) then
+  -- Treat empty old side (append/prepend) as pure additions
+  local old_empty = #old_lines == 0 or (#old_lines == 1 and old_lines[1] == "")
+  if old_empty and (#new_lines > 1 or (new_lines[1] and new_lines[1] ~= "")) then
     for i, line in ipairs(new_lines) do
-      table.insert(diff_lines, {
-        type = "add",
-        content = string.format("+%s", line),
-        old_num = nil,
-        new_num = i,
-      })
+      push("add", "+", line, nil, i)
     end
     return diff_lines
   end
 
-  local old_str = table.concat(old_lines, "\n") .. "\n"
-  local new_str = table.concat(new_lines, "\n") .. "\n"
-  local hunks = vim.diff(old_str, new_str, { result_type = "indices" })
+  local hunks = vim.diff(
+    #old_lines == 0 and "" or (table.concat(old_lines, "\n") .. "\n"),
+    #new_lines == 0 and "" or (table.concat(new_lines, "\n") .. "\n"),
+    { result_type = "indices" }
+  )
 
-  local old_idx = 1
-  local new_idx = 1
+  local old_idx, new_idx = 1, 1
+  local function push_context(limit)
+    while old_idx <= limit and old_idx <= #old_lines and new_idx <= #new_lines do
+      push("context", " ", old_lines[old_idx], old_idx, new_idx)
+      old_idx, new_idx = old_idx + 1, new_idx + 1
+    end
+  end
 
   for _, hunk in ipairs(hunks) do
     local start_a, count_a, start_b, count_b = hunk[1], hunk[2], hunk[3], hunk[4]
-    local ctx_end_a = count_a > 0 and (start_a - 1) or start_a
-    while old_idx <= ctx_end_a and old_idx <= #old_lines and new_idx <= #new_lines do
-      table.insert(diff_lines, {
-        type = "context",
-        content = string.format(" %s", old_lines[old_idx] or ""),
-        old_num = old_idx,
-        new_num = new_idx,
-      })
-      old_idx = old_idx + 1
-      new_idx = new_idx + 1
-    end
-
+    push_context(count_a > 0 and (start_a - 1) or start_a)
     for i = 0, count_a - 1 do
       local idx = start_a + i
-      table.insert(diff_lines, {
-        type = "delete",
-        content = string.format("-%s", old_lines[idx] or ""),
-        old_num = idx,
-        new_num = nil,
-      })
+      push("delete", "-", old_lines[idx], idx, nil)
       old_idx = idx + 1
     end
-
     for i = 0, count_b - 1 do
       local idx = start_b + i
-      table.insert(diff_lines, {
-        type = "add",
-        content = string.format("+%s", new_lines[idx] or ""),
-        old_num = nil,
-        new_num = idx,
-      })
+      push("add", "+", new_lines[idx], nil, idx)
       new_idx = idx + 1
     end
   end
-
-  while old_idx <= #old_lines and new_idx <= #new_lines do
-    table.insert(diff_lines, {
-      type = "context",
-      content = string.format(" %s", old_lines[old_idx] or ""),
-      old_num = old_idx,
-      new_num = new_idx,
-    })
-    old_idx = old_idx + 1
-    new_idx = new_idx + 1
-  end
+  push_context(#old_lines)
 
   return diff_lines
 end
@@ -272,9 +246,11 @@ function Preview:setup_close_autocmds()
   vim.api.nvim_create_autocmd({ "BufWipeout", "WinClosed" }, {
     group = self.cleanup_augroup,
     buffer = self.preview_buf,
-    once = true,
-    callback = function()
-      self:cleanup()
+    callback = function(ev)
+      if ev.event == "WinClosed" and self.preview_win and tonumber(ev.match) ~= self.preview_win then
+        return
+      end
+      self:close_preview()
     end,
   })
 end

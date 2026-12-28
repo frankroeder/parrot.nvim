@@ -492,11 +492,13 @@ end
 
 -- Returns the curl parameters for the API request
 ---@return table
+function MultiProvider:_resolve_current_api_key()
+  local src = self._api_key_source
+  return self:resolve_api_key((type(src) == "table" or type(src) == "function") and src or self.api_key)
+end
+
 function MultiProvider:curl_params()
-  local key_source = (type(self._api_key_source) == "table" or type(self._api_key_source) == "function")
-      and self._api_key_source
-    or self.api_key
-  local api_key = self:resolve_api_key(key_source)
+  local api_key = self:_resolve_current_api_key()
   if not api_key then
     return {}
   end
@@ -534,10 +536,7 @@ end
 -- Verifies the API key or executes a routine to retrieve it
 ---@return boolean
 function MultiProvider:verify()
-  local key_source = (type(self._api_key_source) == "table" or type(self._api_key_source) == "function")
-      and self._api_key_source
-    or self.api_key
-  local resolved_key = self:resolve_api_key(key_source)
+  local resolved_key = self:_resolve_current_api_key()
   if resolved_key then
     self.api_key = resolved_key
     return true

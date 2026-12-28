@@ -49,9 +49,12 @@ describe("preview diff highlighting", function()
       preview_timeout = 200,
       preview_border = "rounded",
     })
+    local quit_calls = 0
     preview:show_diff_preview("old", "new", "rewrite", function()
       applied = applied + 1
-    end, function() end, "file.lua", 1, 1)
+    end, function() end, "file.lua", 1, 1, function()
+      quit_calls = quit_calls + 1
+    end)
 
     assert.is_not_nil(preview.auto_apply_timer)
     assert.is_not_nil(preview.countdown_timer)
@@ -62,6 +65,7 @@ describe("preview diff highlighting", function()
       return false
     end, 20)
     assert.are.equal(0, applied)
+    assert.are.equal(1, quit_calls)
     assert.is_nil(preview.auto_apply_timer)
     assert.is_nil(preview.countdown_timer)
 
@@ -106,6 +110,13 @@ describe("preview_response_handler", function()
     assert.is_true(applied)
     local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
     assert.are.same({ "new top 1", "new top 2", "line 1", "replaced a", "replaced b", "line 4" }, lines)
+
+    -- Also tracks line-1 selections when lines are prepended at row 0
+    local h1 = PreviewResponseHandler:new(queries, buf, nil, "rewrite", 1, 1, "", { enable_preview_mode = false })
+    h1.response = "updated top"
+    vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "header" })
+    assert.is_true(h1:apply_changes())
+    assert.are.same({ "header", "updated top" }, vim.api.nvim_buf_get_lines(buf, 0, 2, false))
     vim.api.nvim_buf_delete(buf, { force = true })
   end)
 

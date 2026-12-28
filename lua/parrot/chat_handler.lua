@@ -518,7 +518,6 @@ function ChatHandler:context(params)
     return
   end
   local file_name = utils.path_join(git_root, ".parrot.md")
-  local buf
 
   if vim.fn.filereadable(file_name) ~= 1 then
     vim.fn.writefile({ "Additional context is provided below.", "" }, file_name)
@@ -529,7 +528,7 @@ function ChatHandler:context(params)
     params.args = self.options.toggle_target
   end
   local target = chatutils.resolve_buf_target(params)
-  buf = self:open_buf(file_name, target, self._toggle_kind.context, true)
+  local buf = self:open_buf(file_name, target, self._toggle_kind.context, true)
 
   if params.range == 2 then
     utils.append_selection(params, cbuf, buf, utils.trim(self.options.template_selection))
@@ -1883,7 +1882,7 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
   local pending = ""
   local safe_curl_params, cleanup_curl_cfg = utils.prepare_curl_args(curl_params)
   local job
-  job = vim.system({ "curl", unpack(safe_curl_params) }, {
+  local spawn_ok, spawned = pcall(vim.system, { "curl", unpack(safe_curl_params) }, {
     stdin = json_payload,
     stdout = function(_, data)
       logger.debug("ChatHandler:query on_stdout", {
@@ -1970,6 +1969,19 @@ function ChatHandler:query(buf, provider, payload, handler, on_exit)
       end)
     end
   end)
+  if not spawn_ok then
+    cleanup_curl_cfg()
+    logger.error("ChatHandler:query failed to spawn curl: " .. tostring(spawned))
+    local qt = self.queries:get(qid)
+    if qt then
+      qt.error_occurred = true
+    end
+    if on_exit then
+      on_exit(qid)
+    end
+    return
+  end
+  job = spawned
 
   -- Determine target type for better tracking
   local target_type = "unknown"

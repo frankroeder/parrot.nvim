@@ -288,28 +288,31 @@ describe("parrot.acp.client_handlers permissions and path jail", function()
     assert.equals(0, vim.fn.filereadable(marker))
   end)
 
-  it("grants only a single operation for allow_once and denies subsequent operations", function()
-    local h, _, _, access = client_handlers.create({})
-    access.note_session("s1", dir)
+  local function grant(h, session_id, kind)
     local orig_select = vim.ui.select
     vim.ui.select = function(_, _, cb)
-      cb("Allow once", 1)
+      cb(kind, 1)
     end
     local outcome = call(h, "session/request_permission", {
-      sessionId = "s1",
+      sessionId = session_id,
       options = {
-        { optionId = "once", kind = "allow_once", name = "Allow once" },
+        { optionId = kind, kind = kind, name = kind },
         { optionId = "no", kind = "reject_once", name = "Reject" },
       },
     })
     vim.ui.select = orig_select
-    assert.equals("once", outcome.outcome.optionId)
+    return outcome
+  end
+
+  it("grants only a single operation for allow_once and denies subsequent operations", function()
+    local h, _, _, access = client_handlers.create({})
+    access.note_session("s1", dir)
+    assert.equals("allow_once", grant(h, "s1", "allow_once").outcome.optionId)
 
     local path = dir .. "/note.txt"
     local _, err = call(h, "fs/write_text_file", { sessionId = "s1", path = path, content = "kept\n" })
     assert.is_nil(err)
 
-    -- Second operation must be denied because allow_once was consumed
     local res, second_err = call(h, "fs/read_text_file", { sessionId = "s1", path = path })
     assert.is_nil(res)
     assert.matches("Permission denied", second_err.message)
@@ -318,19 +321,7 @@ describe("parrot.acp.client_handlers permissions and path jail", function()
   it("allows multiple operations inside the root after allow_always, still jailing outside paths", function()
     local h, _, _, access = client_handlers.create({})
     access.note_session("s1", dir)
-    local orig_select = vim.ui.select
-    vim.ui.select = function(_, _, cb)
-      cb("Allow always", 1)
-    end
-    local outcome = call(h, "session/request_permission", {
-      sessionId = "s1",
-      options = {
-        { optionId = "always", kind = "allow_always", name = "Allow always" },
-        { optionId = "no", kind = "reject_once", name = "Reject" },
-      },
-    })
-    vim.ui.select = orig_select
-    assert.equals("always", outcome.outcome.optionId)
+    assert.equals("allow_always", grant(h, "s1", "allow_always").outcome.optionId)
 
     local path = dir .. "/note.txt"
     local _, err = call(h, "fs/write_text_file", { sessionId = "s1", path = path, content = "kept\n" })

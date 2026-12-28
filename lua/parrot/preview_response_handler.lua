@@ -36,8 +36,7 @@ end
 ---@field params table
 ---@field model_obj table
 ---@field template string
----@field start_mark_id number|nil
----@field end_mark_id number|nil
+---@field target_mark_id number|nil
 ---@field initial_changedtick number|nil
 local PreviewResponseHandler = {}
 PreviewResponseHandler.__index = PreviewResponseHandler
@@ -97,7 +96,7 @@ function PreviewResponseHandler:new(
   return self
 end
 
---- Places extmarks on the source buffer so edits above the selection shift the target range safely.
+--- Places a single range extmark on the source buffer so edits above shift the target range safely.
 function PreviewResponseHandler:place_target_marks()
   if not self.buffer or not vim.api.nvim_buf_is_valid(self.buffer) then
     return
@@ -111,49 +110,34 @@ function PreviewResponseHandler:place_target_marks()
   local end_row = math.max(start_row, math.min(self.end_line - 1, line_count - 1))
   local end_line_text = vim.api.nvim_buf_get_lines(self.buffer, end_row, end_row + 1, false)[1] or ""
 
-  self.start_mark_id = vim.api.nvim_buf_set_extmark(self.buffer, TARGET_NS, start_row, 0, {
-    right_gravity = false,
-  })
-  self.end_mark_id = vim.api.nvim_buf_set_extmark(self.buffer, TARGET_NS, end_row, #end_line_text, {
+  self.target_mark_id = vim.api.nvim_buf_set_extmark(self.buffer, TARGET_NS, start_row, 0, {
+    end_row = end_row,
+    end_col = #end_line_text,
     right_gravity = true,
+    end_right_gravity = false,
   })
 end
 
---- Removes target tracking extmarks from the source buffer.
+--- Removes the target tracking extmark from the source buffer.
 function PreviewResponseHandler:clear_target_marks()
-  if not self.buffer or not vim.api.nvim_buf_is_valid(self.buffer) then
-    self.start_mark_id = nil
-    self.end_mark_id = nil
-    return
+  if self.target_mark_id and self.buffer and vim.api.nvim_buf_is_valid(self.buffer) then
+    pcall(vim.api.nvim_buf_del_extmark, self.buffer, TARGET_NS, self.target_mark_id)
   end
-  if self.start_mark_id then
-    pcall(vim.api.nvim_buf_del_extmark, self.buffer, TARGET_NS, self.start_mark_id)
-    self.start_mark_id = nil
-  end
-  if self.end_mark_id then
-    pcall(vim.api.nvim_buf_del_extmark, self.buffer, TARGET_NS, self.end_mark_id)
-    self.end_mark_id = nil
-  end
+  self.target_mark_id = nil
 end
 
---- Resolves the current 1-based start and end lines using extmarks if available.
+--- Resolves the current 1-based start and end lines using the tracking extmark if available.
 ---@return number|nil start_line, number|nil end_line
 function PreviewResponseHandler:resolve_target_range()
   if not self.buffer or not vim.api.nvim_buf_is_valid(self.buffer) then
     return nil, nil
   end
-  if self.start_mark_id and self.end_mark_id then
-    local s = vim.api.nvim_buf_get_extmark_by_id(self.buffer, TARGET_NS, self.start_mark_id, {})
-    local e = vim.api.nvim_buf_get_extmark_by_id(self.buffer, TARGET_NS, self.end_mark_id, {})
-    if #s == 0 or #e == 0 then
+  if self.target_mark_id then
+    local m = vim.api.nvim_buf_get_extmark_by_id(self.buffer, TARGET_NS, self.target_mark_id, { details = true })
+    if #m == 0 or not m[3] or m[3].end_row == nil or m[3].end_row < m[1] then
       return nil, nil
     end
-    local cur_start = s[1] + 1
-    local cur_end = e[1] + 1
-    if cur_end < cur_start then
-      return nil, nil
-    end
-    return cur_start, cur_end
+    return m[1] + 1, m[3].end_row + 1
   end
   return self.start_line, self.end_line
 end
@@ -390,7 +374,7 @@ function PreviewResponseHandler:create_completion_handler()
   return vim.schedule_wrap(function(qid)
     -- Check if cancelled or errored before showing preview
     local qt = self.queries:get(qid)
-    if qt and (qt.cancelled or qt.error_occurred) then
+    if not qt or qt.cancelled or qt.error_occurred then
       self:clear_target_marks()
       logger.debug("PreviewResponseHandler: Completion cancelled or errored, not showing preview")
       return

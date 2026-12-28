@@ -48,7 +48,7 @@ M.table_to_file = function(tbl, file_path)
     return
   end
 
-  local write_ok, write_err = pcall(file.write, file, json_str)
+  local write_ok, write_err = file:write(json_str)
   file:close()
   if not write_ok then
     pcall(uv.fs_unlink, tmp_path)

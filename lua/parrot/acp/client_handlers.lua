@@ -391,25 +391,16 @@ function M.create(opts)
     end
 
     if method == "terminal/create" then
-      local cwd = params.cwd
-      if type(cwd) ~= "string" or cwd == "" then
-        if not approved(params.sessionId) then
-          deny(respond, "Permission denied")
-          return
-        end
-        cwd = (type(params.sessionId) == "string" and session_root[params.sessionId]) or roots[1]
-        if not cwd then
-          deny(respond, "Path is outside the allowed project root")
-          return
-        end
-        consume_grant(params.sessionId)
-      else
-        local resolved_cwd, cwd_err = authorize(params.sessionId, cwd)
-        if not resolved_cwd then
-          deny(respond, cwd_err)
-          return
-        end
-        cwd = resolved_cwd
+      local raw_cwd = (type(params.cwd) == "string" and params.cwd ~= "") and params.cwd
+        or ((type(params.sessionId) == "string" and session_root[params.sessionId]) or roots[1])
+      if not raw_cwd then
+        deny(respond, approved(params.sessionId) and "Path is outside the allowed project root" or "Permission denied")
+        return
+      end
+      local cwd, cwd_err = authorize(params.sessionId, raw_cwd)
+      if not cwd then
+        deny(respond, cwd_err)
+        return
       end
 
       local args = params.args or {}

@@ -681,13 +681,18 @@ M.prepare_curl_args = function(args)
   end
   local payload = table.concat(lines, "\n") .. "\n"
 
-  local fd, open_err = uv.fs_open(cfg_path, "w", tonumber("600", 8))
+  local fd, open_err = uv.fs_open(cfg_path, "wx", tonumber("600", 8))
   if not fd then
     logger.warning("Failed to create curl header config file, falling back to argv", { error = open_err })
     return args, function() end
   end
-  uv.fs_write(fd, payload, 0)
+  local written, write_err = uv.fs_write(fd, payload, 0)
   uv.fs_close(fd)
+  if not written then
+    pcall(uv.fs_unlink, cfg_path)
+    logger.warning("Failed to write curl header config file, falling back to argv", { error = write_err })
+    return args, function() end
+  end
 
   table.insert(safe_args, "-K")
   table.insert(safe_args, cfg_path)
